@@ -9,7 +9,7 @@ description = "Share your phone's files over Wi-Fi with a beautiful web UI: stre
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Abdulrahman Hamad" }]
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 keywords = ["termux", "file-sharing", "wifi", "android", "iphone", "http-server", "file-transfer"]
 classifiers = [
   "Programming Language :: Python :: 3",
