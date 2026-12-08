@@ -1,0 +1,1631 @@
+#!/usr/bin/env python3
+"""
+Phone Share - share your phone's files over Wi-Fi with a fast, good-looking web UI.
+
+One Python file, standard library only. Built for Termux on Android, works on any
+computer too. Open the address it prints in any browser on the same network
+(designed around iPhone Safari - nothing to install on the other device).
+
+  * browse in a grid (thumbnails), list or a Photos timeline grouped by month
+  * preview photos, stream videos & music with seeking, read text and PDFs
+  * play MKV/TS/FLV in Safari: converted on the fly with ffmpeg (no re-encoding)
+  * download files (resumable) or any selection as one ZIP with real progress (>4 GB OK)
+  * upload from the other device back to the phone
+  * PIN protection, QR-code login, Add-to-Home-Screen app, live transfer speed in terminal
+
+Optional extras, auto-detected (Termux):
+  pkg install python-pillow   fast photo thumbnails
+  pkg install ffmpeg          video thumbnails + MKV playback in Safari
+  pkg install libqrencode     QR code in the terminal
+
+  https://github.com/wadaln3ma/phone-share  -  MIT License
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import zlib
+from datetime import datetime
+from email.utils import formatdate
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+__version__ = "1.0.0"
+
+try:
+    from PIL import Image, ImageOps  # optional
+    HAVE_PIL = True
+except Exception:
+    HAVE_PIL = False
+
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+CHUNK = 1024 * 1024
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "phone-share")
+THUMB_DIR = os.path.join(CACHE, "thumbs")
+REMUX_DIR = os.path.join(CACHE, "remux")
+REMUX_KEEP = 3                               # converted videos kept in cache
+THUMB_SEM = threading.BoundedSemaphore(2)    # don't cook the phone
+MEDIA_SCAN_LIMIT = 50000
+
+
+class CFG:
+    root = ""
+    pin = None
+    token = ""
+    hidden = False
+    read_only = False
+
+
+# =========================================================================== file types
+
+KINDS = {
+    "image": {"jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "avif", "tif", "tiff", "dng"},
+    "video": {"mp4", "m4v", "mov", "3gp", "mkv", "avi", "webm", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg"},
+    "audio": {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "amr", "wma"},
+    "pdf": {"pdf"},
+    "text": {"txt", "md", "csv", "tsv", "json", "xml", "log", "py", "js", "ts", "html", "htm",
+             "css", "ini", "cfg", "conf", "yaml", "yml", "sh", "srt", "vtt", "kml", "geojson",
+             "sql", "java", "kt", "c", "cpp", "h", "cs", "go", "rs", "toml", "gpx"},
+    "archive": {"zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "apk"},
+}
+WEB_OK = {  # what iPhone Safari can show / play natively
+    "image": {"jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "avif", "tif", "tiff"},
+    "video": {"mp4", "m4v", "mov", "3gp"},
+    "audio": {"mp3", "m4a", "aac", "wav", "flac"},
+}
+REMUXABLE = {"mkv", "m2ts", "mts", "flv", "avi", "webm", "mpg", "mpeg", "wmv"}
+SAFARI_VCODECS = {"h264", "hevc"}
+SAFARI_ACODECS = {"aac", "mp3", "alac", "ac3", "eac3"}
+MIME = {
+    "mp4": "video/mp4", "m4v": "video/x-m4v", "mov": "video/quicktime", "3gp": "video/3gpp",
+    "mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo",
+    "heic": "image/heic", "heif": "image/heif", "webp": "image/webp", "avif": "image/avif",
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
+    "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "wav": "audio/wav",
+    "flac": "audio/flac", "ogg": "audio/ogg", "opus": "audio/ogg", "pdf": "application/pdf",
+    "zip": "application/zip", "apk": "application/vnd.android.package-archive",
+}
+DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
+                     r"(?:[-_ T]?([01]\d|2[0-3])[-_.:]?([0-5]\d)[-_.:]?([0-5]\d))?(?!\d)")
+
+
+def kind_of(name):
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    for k, exts in KINDS.items():
+        if ext in exts:
+            return k, ext
+    return "other", ext
+
+
+def web_ok(kind, ext):
+    if kind in ("pdf", "text"):
+        return True
+    return ext in WEB_OK.get(kind, ())
+
+
+def has_thumb(kind, ext):
+    if kind == "image":
+        return HAVE_PIL or ext in WEB_OK["image"]
+    if kind == "video":
+        return bool(FFMPEG)
+    return False
+
+
+def content_type(path, kind, ext):
+    if kind == "text":  # never let a shared .html/.js run inside the page
+        return "text/plain; charset=utf-8"
+    return MIME.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
+
+
+def taken_time(name, mtime):
+    """Date from names like IMG_20241203_142233.jpg / PXL_20241203... / 2024-12-03 14.22.33.png"""
+    m = DATE_RE.search(name)
+    if m:
+        try:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            hh, mm, ss = (int(m.group(i) or 0) for i in (4, 5, 6))
+            return int(datetime(y, mo, d, hh, mm, ss).timestamp())
+        except (ValueError, OverflowError, OSError):
+            pass
+    return int(mtime)
+
+
+# =========================================================================== helpers
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or u == "TB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+
+def safe_path(rel):
+    """Map a URL path to a path inside the shared root (no ../ escapes)."""
+    rel = (rel or "").replace("\\", "/").strip("/")
+    if rel in ("", "."):
+        return CFG.root
+    full = os.path.normpath(os.path.join(CFG.root, rel))
+    if full == CFG.root or full.startswith(CFG.root + os.sep):
+        return full
+    return None
+
+
+def rel_of(full):
+    r = os.path.relpath(full, CFG.root)
+    return "" if r == "." else r.replace(os.sep, "/")
+
+
+def disposition(kind, name):
+    return f"{kind}; filename*=UTF-8''" + urllib.parse.quote(name)
+
+
+BAD_CHARS = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
+
+
+def clean_filename(name):
+    name = os.path.basename((name or "").replace("\\", "/"))
+    name = BAD_CHARS.sub("_", name).strip().strip(".")
+    if not name:
+        name = "upload"
+    while len(name.encode("utf-8")) > 200:          # Android filename limit is 255 bytes
+        stem, ext = os.path.splitext(name)
+        name = stem[:-1] + ext
+    return name
+
+
+def unique_path(folder, name):
+    path = os.path.join(folder, name)
+    stem, ext = os.path.splitext(name)
+    n = 1
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{stem} ({n}){ext}")
+        n += 1
+    return path
+
+
+# =========================================================================== terminal output & live transfer stats
+
+OUT_LOCK = threading.Lock()
+TTY = sys.stderr.isatty()
+
+
+def emit(line):
+    with OUT_LOCK:
+        if TTY:
+            sys.stderr.write("\r\033[K")
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+
+class Transfers:
+    """Tracks running downloads/uploads for the live status line and session totals."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = {}
+        self.seq = 0
+        self.sent = self.received = 0
+        self.files_out = self.files_in = 0
+
+    def start(self, name, total, up=False):
+        with self.lock:
+            self.seq += 1
+            now = time.time()
+            self.active[self.seq] = {"name": name, "total": total, "done": 0, "up": up,
+                                     "t": now, "last_t": now, "last_done": 0, "speed": 0.0}
+            return self.seq
+
+    def add(self, tid, n):
+        with self.lock:
+            a = self.active.get(tid)
+            if a:
+                a["done"] += n
+                if a["up"]:
+                    self.received += n
+                else:
+                    self.sent += n
+
+    def end(self, tid, ok):
+        with self.lock:
+            a = self.active.pop(tid, None)
+            if a and ok:
+                if a["up"]:
+                    self.files_in += 1
+                else:
+                    self.files_out += 1
+            return a
+
+    def status_line(self):
+        with self.lock:
+            now = time.time()
+            parts = []
+            for a in self.active.values():
+                dt = now - a["last_t"]
+                if dt >= 0.8:
+                    inst = (a["done"] - a["last_done"]) / dt
+                    a["speed"] = inst if a["speed"] == 0 else a["speed"] * 0.5 + inst * 0.5
+                    a["last_t"], a["last_done"] = now, a["done"]
+                name = a["name"] if len(a["name"]) <= 22 else a["name"][:10] + "…" + a["name"][-11:]
+                pct = f"{a['done'] * 100 // a['total']:>3}%" if a["total"] else human(a["done"])
+                parts.append(f"{'↑' if a['up'] else '↓'} {name} {pct} {human(a['speed'])}/s")
+            return "  " + "   ".join(parts) if parts else ""
+
+
+TRANSFERS = Transfers()
+
+
+def status_loop():
+    shown = False
+    while True:
+        time.sleep(1)
+        line = TRANSFERS.status_line()
+        with OUT_LOCK:
+            if line:
+                width = shutil.get_terminal_size((80, 20)).columns
+                sys.stderr.write("\r\033[K" + line[: width - 1])
+                sys.stderr.flush()
+                shown = True
+            elif shown:
+                sys.stderr.write("\r\033[K")
+                sys.stderr.flush()
+                shown = False
+
+
+# =========================================================================== PIN lockout
+
+FAILS = {}
+FAIL_LOCK = threading.Lock()
+
+
+def check_pin(ip, pin):
+    """'ok', 'bad' or 'locked'. 5 wrong tries -> 60 s lockout per device."""
+    with FAIL_LOCK:
+        n, until = FAILS.get(ip, (0, 0))
+        if until > time.time():
+            return "locked"
+        if CFG.pin and secrets.compare_digest(pin or "", CFG.pin):
+            FAILS.pop(ip, None)
+            return "ok"
+        n += 1
+        FAILS[ip] = (0, time.time() + 60) if n >= 5 else (n, 0)
+        return "locked" if n >= 5 else "bad"
+
+
+# =========================================================================== thumbnails
+
+def file_key(full):
+    st = os.stat(full)
+    return hashlib.sha1(f"{full}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()
+
+
+def build_thumb(full, kind):
+    try:
+        key = file_key(full)
+    except OSError:
+        return None
+    out = os.path.join(THUMB_DIR, key[:2], key + ".jpg")
+    if os.path.exists(out):
+        return out
+    with THUMB_SEM:
+        if os.path.exists(out):
+            return out
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        tmp = f"{out}.{threading.get_ident()}.tmp"
+        try:
+            if kind == "image" and HAVE_PIL:
+                with Image.open(full) as src:
+                    src.draft("RGB", (720, 720))          # fast JPEG downscale
+                    im = ImageOps.exif_transpose(src) or src
+                    im.thumbnail((360, 360))
+                    im.convert("RGB").save(tmp, "JPEG", quality=78)
+            elif kind == "video" and FFMPEG:
+                for ss in ("1", "0"):
+                    subprocess.run(
+                        [FFMPEG, "-v", "error", "-ss", ss, "-i", full, "-frames:v", "1",
+                         "-vf", "scale=360:-2", "-f", "mjpeg", "-y", tmp],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+                    if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+                        break
+            if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+                os.replace(tmp, out)
+                return out
+        except Exception:
+            pass
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    return None
+
+
+# =========================================================================== MKV -> MP4 for Safari (remux, no re-encode)
+
+REMUX_JOBS = {}
+REMUX_LOCK = threading.Lock()
+
+
+def probe(full):
+    r = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
+                        "stream=codec_type,codec_name:format=duration", "-of", "json", full],
+                       capture_output=True, text=True, timeout=30)
+    data = json.loads(r.stdout or "{}")
+    v = [s.get("codec_name", "") for s in data.get("streams", []) if s.get("codec_type") == "video"]
+    a = [s.get("codec_name", "") for s in data.get("streams", []) if s.get("codec_type") == "audio"]
+    try:
+        dur = float(data.get("format", {}).get("duration") or 0)
+    except ValueError:
+        dur = 0.0
+    return v, a, dur
+
+
+def prune_remux_cache(keep):
+    try:
+        files = [os.path.join(REMUX_DIR, f) for f in os.listdir(REMUX_DIR) if f.endswith(".mp4")]
+    except OSError:
+        return
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for p in files[keep:]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+class RemuxJob(threading.Thread):
+    def __init__(self, full, key):
+        super().__init__(daemon=True)
+        self.full, self.key = full, key
+        self.out = os.path.join(REMUX_DIR, key + ".mp4")
+        self.state, self.pct, self.reason = "running", 0, ""
+
+    def run(self):
+        tmp = self.out + ".part"
+        try:
+            vcodecs, acodecs, dur = probe(self.full)
+            vc = vcodecs[0] if vcodecs else ""
+            if vc not in SAFARI_VCODECS:
+                self.fail(f"The video uses {vc.upper() or 'an unknown codec'}, which Safari can't play. "
+                          "Open it in VLC instead.")
+                return
+            os.makedirs(REMUX_DIR, exist_ok=True)
+            prune_remux_cache(REMUX_KEEP - 1)
+            need = os.path.getsize(self.full) * 1.05 + 200 * 1024 * 1024
+            if shutil.disk_usage(REMUX_DIR).free < need:
+                self.fail("Not enough free space on the phone to convert this video.")
+                return
+            cmd = [FFMPEG, "-v", "error", "-y", "-i", self.full, "-map", "0:v:0", "-map", "0:a?",
+                   "-c:v", "copy"]
+            if vc == "hevc":
+                cmd += ["-tag:v", "hvc1"]                   # needed for Apple players
+            if acodecs and any(c not in SAFARI_ACODECS for c in acodecs):
+                cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+            else:
+                cmd += ["-c:a", "copy"]
+            cmd += ["-sn", "-dn", "-progress", "pipe:1", "-nostats", "-f", "mp4", tmp]
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for line in p.stdout:
+                if line.startswith("out_time_us=") and dur > 0:
+                    try:
+                        self.pct = max(0, min(99, int(int(line.split("=")[1]) / 1e4 / dur)))
+                    except ValueError:
+                        pass
+            err = p.stderr.read()
+            if p.wait() != 0 or not os.path.exists(tmp):
+                self.fail("Conversion failed: " + (err.strip().splitlines() or ["unknown error"])[-1][:160])
+                return
+            os.replace(tmp, self.out)
+            self.pct, self.state = 100, "done"
+            emit(f"{time.strftime('%H:%M:%S')}  🎞  ready for Safari: {os.path.basename(self.full)}")
+        except Exception as e:  # noqa: BLE001 - report anything to the UI
+            self.fail(f"Conversion failed: {e}")
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def fail(self, reason):
+        self.state, self.reason = "error", reason
+
+
+def remux_status(full):
+    key = file_key(full)
+    out = os.path.join(REMUX_DIR, key + ".mp4")
+    with REMUX_LOCK:
+        job = REMUX_JOBS.get(key)
+        if os.path.exists(out) and (job is None or job.state == "done"):
+            os.utime(out)                                # mark as recently used
+            return {"state": "done", "pct": 100}, out
+        if job is None or job.state == "error" and job.reason.startswith("Conversion failed"):
+            job = RemuxJob(full, key)
+            REMUX_JOBS[key] = job
+            job.start()
+    return {"state": job.state, "pct": job.pct, "reason": job.reason}, out
+
+
+# =========================================================================== streaming ZIP64
+# Uncompressed (STORED) ZIP64 written on the fly. Every size is known up front, so the
+# exact Content-Length is sent and the browser shows real progress. No temp files.
+
+def dos_datetime(ts):
+    t = time.localtime(ts)
+    if t.tm_year < 1980:
+        return 0, (1 << 5) | 1
+    y = min(t.tm_year, 2107)
+    return ((t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2),
+            ((y - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday)
+
+
+class ZipStream:
+    LOCAL_FIXED = 30 + 20      # header + zip64 extra
+    DESC = 24                  # zip64 data descriptor
+    CENTRAL_FIXED = 46 + 28    # header + zip64 extra
+    END = 56 + 20 + 22         # zip64 EOCD + locator + EOCD
+
+    def __init__(self, entries):
+        self.entries = [(fp, arc.encode("utf-8"), size, mt, mode) for fp, arc, size, mt, mode in entries]
+
+    def total_size(self):
+        n = self.END
+        for _, name, size, _, _ in self.entries:
+            n += self.LOCAL_FIXED + self.CENTRAL_FIXED + 2 * len(name) + size + self.DESC
+        return n
+
+    def write_to(self, write):
+        offset, central = 0, []
+        for fp, name, size, mtime, mode in self.entries:
+            t, d = dos_datetime(mtime)
+            write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 45, 0x0808, 0, t, d, 0,
+                              0xFFFFFFFF, 0xFFFFFFFF, len(name), 20)
+                  + name + struct.pack("<HHQQ", 1, 16, 0, 0))
+            crc, left = 0, size
+            try:
+                with open(fp, "rb") as f:
+                    while left > 0:
+                        buf = f.read(min(CHUNK, left))
+                        if not buf:
+                            break
+                        crc = zlib.crc32(buf, crc)
+                        write(buf)
+                        left -= len(buf)
+            except OSError as e:
+                emit(f"  ! could not read {fp}: {e}")
+            while left > 0:      # file shrank / unreadable: pad so the size stays exact
+                pad = b"\0" * min(CHUNK, left)
+                crc = zlib.crc32(pad, crc)
+                write(pad)
+                left -= len(pad)
+            write(struct.pack("<IIQQ", 0x08074B50, crc, size, size))
+            central.append((name, t, d, crc, size, offset, mode))
+            offset += self.LOCAL_FIXED + len(name) + size + self.DESC
+
+        cd = bytearray()
+        for name, t, d, crc, size, off, mode in central:
+            cd += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, (3 << 8) | 45, 45, 0x0808, 0,
+                              t, d, crc, 0xFFFFFFFF, 0xFFFFFFFF, len(name), 28, 0, 0, 0,
+                              ((mode or 0o100644) & 0xFFFF) << 16, 0xFFFFFFFF)
+            cd += name + struct.pack("<HHQQQ", 1, 24, size, size, off)
+        n, cd_size = len(central), len(cd)
+        cd += struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, n, n, cd_size, offset)
+        cd += struct.pack("<IIQI", 0x07064B50, 0, offset + cd_size, 1)
+        cd += struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, min(n, 0xFFFF), min(n, 0xFFFF),
+                          0xFFFFFFFF, 0xFFFFFFFF, 0)
+        write(bytes(cd))
+
+
+def collect_entries(targets):
+    """Expand selected files/folders into (full, arcname, size, mtime, mode)."""
+    if len(targets) == 1:
+        base = os.path.dirname(targets[0]) if targets[0] != CFG.root else CFG.root
+    else:
+        base = os.path.commonpath(targets)
+    out, seen = [], set()
+
+    def add(fp):
+        try:
+            st = os.stat(fp)
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode) or not os.access(fp, os.R_OK):
+            return
+        arc = os.path.relpath(fp, base).replace(os.sep, "/")
+        if arc not in seen:
+            seen.add(arc)
+            out.append((fp, arc, st.st_size, st.st_mtime, st.st_mode))
+
+    for t in targets:
+        if os.path.isdir(t):
+            for dirpath, dirnames, filenames in os.walk(t):
+                if not CFG.hidden:
+                    dirnames[:] = [x for x in dirnames if not x.startswith(".")]
+                dirnames.sort()
+                for fn in sorted(filenames):
+                    if CFG.hidden or not fn.startswith("."):
+                        add(os.path.join(dirpath, fn))
+        else:
+            add(t)
+    return out
+
+
+def scan_media(folder, limit=MEDIA_SCAN_LIMIT, time_budget=15.0):
+    """All photos/videos under a folder (recursive), newest first."""
+    items, t0, truncated = [], time.time(), False
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = sorted(d for d in dirnames
+                             if (CFG.hidden or not d.startswith(".")) and not (dirpath == CFG.root and d == "Android"))
+        for fn in filenames:
+            if not CFG.hidden and fn.startswith("."):
+                continue
+            k, ext = kind_of(fn)
+            if k not in ("image", "video"):
+                continue
+            fp = os.path.join(dirpath, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            items.append({"r": rel_of(fp), "n": fn, "d": 0, "s": st.st_size,
+                          "m": taken_time(fn, st.st_mtime), "k": k,
+                          "w": int(web_ok(k, ext)), "t": int(has_thumb(k, ext)),
+                          "x": int(bool(FFMPEG and FFPROBE and ext in REMUXABLE))})
+        if len(items) >= limit or time.time() - t0 > time_budget:
+            truncated = True
+            break
+    items.sort(key=lambda i: i["m"], reverse=True)
+    return items[:limit], truncated
+
+
+# =========================================================================== HTTP handler
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"      # keep-alive: much smoother video seeking
+    server_version = f"phone-share/{__version__}"
+    timeout = 300
+
+    # ---- plumbing
+    def log_message(self, fmt, *args):
+        pass
+
+    def note(self, msg):
+        emit(f"{time.strftime('%H:%M:%S')}  {self.client_address[0]:<15} {msg}")
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout):
+            self.close_connection = True
+
+    def send_bytes(self, data, ctype, status=200, headers=None, head=False):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+    def send_json(self, obj, status=200):
+        self.send_bytes(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode(),
+                        "application/json; charset=utf-8", status, {"Cache-Control": "no-store"})
+
+    def send_plain(self, status, msg):
+        self.send_bytes(msg.encode(), "text/plain; charset=utf-8", status)
+
+    def redirect(self, loc, set_cookie=False):
+        self.send_response(303)
+        self.send_header("Location", loc)
+        self.send_header("Content-Length", "0")
+        if set_cookie:
+            self.send_header("Set-Cookie", f"share_tok={CFG.token}; Path=/; HttpOnly; "
+                                           "SameSite=Lax; Max-Age=2592000")
+        self.end_headers()
+
+    def read_form(self, limit=8 * 1024 * 1024):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise ValueError("body too large")
+        return urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace") if n else "")
+
+    # ---- auth
+    def authed(self, query):
+        if CFG.pin is None:
+            return True
+        k = query.get("k", [""])[0]
+        if k and secrets.compare_digest(k, CFG.token):
+            return True
+        c = cookies.SimpleCookie()
+        try:
+            c.load(self.headers.get("Cookie", ""))
+        except cookies.CookieError:
+            return False
+        m = c.get("share_tok")
+        return bool(m and secrets.compare_digest(m.value, CFG.token))
+
+    def login_page(self, msg="", status=401):
+        self.send_bytes(LOGIN_HTML.replace("__MSG__", msg).encode(), "text/html; charset=utf-8",
+                        status, {"Cache-Control": "no-store"})
+
+    # ---- routing
+    def do_HEAD(self):
+        self.do_GET(head=True)
+
+    def do_GET(self, head=False):
+        url = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(url.query)
+        path = url.path
+
+        # public: app icon + manifest (iOS fetches them without cookies)
+        if path == "/favicon.ico":
+            return self.send_bytes(b"", "image/x-icon", 204)
+        if path in ("/icon.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+            return self.send_bytes(ICON_PNG, "image/png", 200, {"Cache-Control": "public, max-age=604800"}, head)
+        if path == "/manifest.webmanifest":
+            return self.send_bytes(MANIFEST, "application/manifest+json", 200, None, head)
+
+        if "pin" in q and CFG.pin:                       # QR-code / link login
+            r = check_pin(self.client_address[0], q["pin"][0])
+            if r == "ok":
+                return self.redirect(path or "/", set_cookie=True)
+            return self.login_page("Too many tries, wait a minute." if r == "locked" else "Wrong PIN")
+
+        if not self.authed(q):
+            if path.startswith(("/api/", "/raw/", "/thumb/", "/zip", "/remuxed/")):
+                return self.send_plain(401, "PIN required")
+            return self.login_page()
+
+        if path == "/":
+            page = (APP_HTML.replace("__TOKEN__", CFG.token if CFG.pin else "")
+                    .replace("__RO__", "1" if CFG.read_only else "")
+                    .replace("__VER__", __version__))
+            return self.send_bytes(page.encode(), "text/html; charset=utf-8", 200,
+                                   {"Cache-Control": "no-store"}, head)
+        if path == "/api/list":
+            return self.api_list(q.get("p", [""])[0])
+        if path == "/api/media":
+            return self.api_media(q.get("p", [""])[0])
+        if path == "/api/remux":
+            return self.api_remux(q.get("p", [""])[0])
+        if path.startswith("/raw/"):
+            return self.serve_raw(safe_path(urllib.parse.unquote(path[5:])), download="dl" in q, head=head)
+        if path.startswith("/remuxed/"):
+            return self.serve_remuxed(safe_path(urllib.parse.unquote(path[9:])), head)
+        if path.startswith("/thumb/"):
+            return self.serve_thumb(safe_path(urllib.parse.unquote(path[7:])), head)
+        if path == "/zip":
+            return self.serve_zip(q.get("p", []), head)
+        self.send_plain(404, "Not found")
+
+    def do_POST(self):
+        url = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(url.query)
+        if url.path == "/upload":
+            if not self.authed(q):
+                self.close_connection = True
+                return self.send_plain(401, "PIN required")
+            return self.handle_upload(q)
+        try:
+            form = self.read_form()
+        except ValueError:
+            self.close_connection = True
+            return self.send_plain(413, "Too large")
+        if url.path == "/login":
+            r = check_pin(self.client_address[0], form.get("pin", [""])[0].strip())
+            if r == "ok":
+                return self.redirect("/", set_cookie=True)
+            return self.login_page("Too many tries, wait a minute." if r == "locked" else "Wrong PIN")
+        if not self.authed(q):
+            return self.send_plain(401, "PIN required")
+        if url.path == "/zip":
+            return self.serve_zip(form.get("p", []), False)
+        self.send_plain(404, "Not found")
+
+    # ---- JSON APIs
+    def api_list(self, rel):
+        full = safe_path(rel)
+        if not full or not os.path.isdir(full):
+            return self.send_json({"error": "not found"}, 404)
+        items = []
+        try:
+            with os.scandir(full) as it:
+                for e in it:
+                    if not CFG.hidden and e.name.startswith("."):
+                        continue
+                    try:
+                        is_dir = e.is_dir()
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    if is_dir:
+                        items.append({"n": e.name, "d": 1, "s": 0, "m": int(st.st_mtime)})
+                    else:
+                        k, ext = kind_of(e.name)
+                        items.append({"n": e.name, "d": 0, "s": st.st_size, "m": int(st.st_mtime),
+                                      "k": k, "w": int(web_ok(k, ext)), "t": int(has_thumb(k, ext)),
+                                      "x": int(bool(FFMPEG and FFPROBE and ext in REMUXABLE))})
+        except PermissionError:
+            return self.send_json({"error": "permission denied"}, 403)
+        self.send_json({"path": rel_of(full), "items": items})
+
+    def api_media(self, rel):
+        full = safe_path(rel)
+        if not full or not os.path.isdir(full):
+            return self.send_json({"error": "not found"}, 404)
+        items, truncated = scan_media(full)
+        self.send_json({"path": rel_of(full), "items": items, "truncated": truncated})
+
+    def api_remux(self, rel):
+        full = safe_path(rel)
+        if not full or not os.path.isfile(full):
+            return self.send_json({"state": "error", "reason": "File not found"}, 404)
+        if not (FFMPEG and FFPROBE):
+            return self.send_json({"state": "error", "reason": "ffmpeg is not installed in Termux "
+                                                               "(pkg install ffmpeg)."})
+        status, _ = remux_status(full)
+        self.send_json(status)
+
+    # ---- single file: Range + If-Range + ETag (resumable downloads, video seeking)
+    def serve_raw(self, full, download=False, head=False, cache=None, name=None):
+        if not full or not os.path.isfile(full):
+            return self.send_plain(404, "Not found")
+        try:
+            st = os.stat(full)
+        except OSError:
+            return self.send_plain(404, "Not found")
+        size = st.st_size
+        etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+        lastmod = formatdate(st.st_mtime, usegmt=True)
+        kind, ext = kind_of(full)
+        name = name or os.path.basename(full)
+
+        if not download and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        start, end, status = 0, size - 1, 200
+        rng = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
+        if rng and if_range and if_range not in (etag, lastmod):
+            rng = None                               # file changed: send it whole
+        if rng and size > 0:
+            try:
+                unit, spec = rng.split("=", 1)
+                if unit.strip() != "bytes":
+                    raise ValueError
+                s, e = spec.split(",")[0].strip().split("-")
+                if s:
+                    start = int(s)
+                    end = min(int(e), size - 1) if e else size - 1
+                else:
+                    start = max(0, size - int(e))
+                if start > end or start >= size:
+                    raise ValueError
+                status = 206
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        length = max(0, end - start + 1)
+
+        self.send_response(status)
+        self.send_header("Content-Type", content_type(full, kind, ext))
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", lastmod)
+        self.send_header("Cache-Control", cache or "private, max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Disposition", disposition("attachment" if download else "inline", name))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if head or length == 0:
+            return
+
+        tid = None
+        if download:
+            self.note(f"⬇  {rel_of(full)}  ({human(size)})" if start == 0
+                      else f"⏯  resuming {rel_of(full)} at {human(start)}")
+            tid = TRANSFERS.start(name, length)
+        ok = False
+        try:
+            with open(full, "rb") as f:
+                pos, left = start, length
+                while left > 0:                          # kernel-level copy in 8 MB steps
+                    n = self.connection.sendfile(f, pos, min(8 * CHUNK, left)) or 0
+                    if n <= 0:
+                        break
+                    pos += n
+                    left -= n
+                    if tid:
+                        TRANSFERS.add(tid, n)
+            ok = left == 0
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            self.close_connection = True
+        finally:
+            if tid:
+                TRANSFERS.end(tid, ok)
+                if not ok:
+                    self.note(f"✖  {name} interrupted (Safari can resume it)")
+
+    def serve_remuxed(self, full, head):
+        if not full or not os.path.isfile(full) or not FFMPEG:
+            return self.send_plain(404, "Not found")
+        status, out = remux_status(full)
+        if status["state"] != "done":
+            return self.send_plain(409, "Not ready")
+        self.serve_raw(out, head=head, name=os.path.splitext(os.path.basename(full))[0] + ".mp4")
+
+    # ---- thumbnails
+    def serve_thumb(self, full, head):
+        if not full or not os.path.isfile(full):
+            return self.send_plain(404, "Not found")
+        kind, ext = kind_of(full)
+        out = None
+        if (kind == "image" and HAVE_PIL) or (kind == "video" and FFMPEG):
+            out = build_thumb(full, kind)
+        if out:
+            with open(out, "rb") as f:
+                data = f.read()
+            return self.send_bytes(data, "image/jpeg", 200, {"Cache-Control": "private, max-age=604800"}, head)
+        if kind == "image" and ext in WEB_OK["image"]:
+            return self.serve_raw(full, head=head, cache="private, max-age=604800")
+        self.send_plain(404, "No thumbnail")
+
+    # ---- ZIP download
+    def serve_zip(self, rels, head):
+        targets = []
+        for r in rels:
+            full = safe_path(r)
+            if full and os.path.exists(full) and full not in targets:
+                targets.append(full)
+        if not targets:
+            return self.send_plain(400, "Nothing selected")
+        entries = collect_entries(targets)
+        if not entries:
+            return self.send_plain(400, "No readable files in the selection")
+
+        if targets == [CFG.root]:
+            zipname = "all-files.zip"
+        elif len(targets) == 1:
+            base = os.path.basename(targets[0])
+            zipname = (base if os.path.isdir(targets[0]) else os.path.splitext(base)[0]) + ".zip"
+        else:
+            zipname = f"{len(entries)}-files.zip"
+
+        z = ZipStream(entries)
+        total = z.total_size()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Content-Disposition", disposition("attachment", zipname))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if head:
+            return
+        self.note(f"🗜  {zipname}: {len(entries)} files, {human(total)}")
+        tid, t0, ok = TRANSFERS.start(zipname, total), time.time(), False
+
+        def write(b):
+            self.wfile.write(b)
+            TRANSFERS.add(tid, len(b))
+
+        try:
+            z.write_to(write)
+            ok = True
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            self.close_connection = True
+        finally:
+            TRANSFERS.end(tid, ok)
+        dt = max(time.time() - t0, 0.001)
+        self.note(f"✔  {zipname} done in {dt:.0f}s ({human(total / dt)}/s)" if ok else f"✖  {zipname} cancelled")
+
+    # ---- upload (raw body streamed straight to disk; no multipart parsing, no RAM limits)
+    def handle_upload(self, q):
+        def refuse(status, msg):
+            self.close_connection = True                  # body not read: drop the connection
+            return self.send_json({"error": msg}, status)
+
+        if CFG.read_only:
+            return refuse(403, "Uploads are turned off (--read-only)")
+        folder = safe_path(q.get("dir", [""])[0])
+        if not folder or not os.path.isdir(folder):
+            return refuse(404, "Folder not found")
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return refuse(411, "Content-Length required")
+        name = clean_filename(urllib.parse.unquote(self.headers.get("X-Filename", "")) or "upload")
+        try:
+            if shutil.disk_usage(folder).free < length + 50 * 1024 * 1024:
+                return refuse(507, "Not enough free space on the phone")
+        except OSError:
+            pass
+
+        tmp = os.path.join(folder, f".{name}.{secrets.token_hex(3)}.part")
+        tid, ok = TRANSFERS.start(name, length, up=True), False
+        try:
+            with open(tmp, "wb") as f:
+                left = length
+                while left > 0:
+                    buf = self.rfile.read(min(CHUNK, left))
+                    if not buf:
+                        raise ConnectionError("client went away")
+                    f.write(buf)
+                    left -= len(buf)
+                    TRANSFERS.add(tid, len(buf))
+            final = unique_path(folder, name)
+            os.replace(tmp, final)
+            try:
+                mtime = int(self.headers.get("X-Mtime", "0")) / 1000
+                if mtime > 0:
+                    os.utime(final, (mtime, mtime))       # keep the photo's original date
+            except (ValueError, OSError):
+                pass
+            ok = True
+        except PermissionError:
+            return refuse(403, "No permission to write in this folder")
+        except (ConnectionError, TimeoutError, socket.timeout, OSError) as e:
+            self.close_connection = True
+            self.note(f"✖  upload {name} failed: {e}")
+            return
+        finally:
+            TRANSFERS.end(tid, ok)
+            if not ok and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        self.note(f"⬆  {rel_of(final)}  ({human(length)})")
+        self.send_json({"ok": True, "name": os.path.basename(final)})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+# =========================================================================== web assets
+
+ICON_PNG = base64.b64decode((
+    "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAAt7UlEQVR42u3de5AsZ33e8ed9u2dmL+cmCWQbV2IhDkbSCReV"
+    "JLAQSEJYsmRVgKRIIDhcJAE2kCBSEBNXEidlp1QuKByEkSEFSIaAbSrBxjIGmYsRAkkm4mIC4uIKcoWqYATSOTqX3Z1Ld7/5"
+    "Y2bP7uxOT/fM9Fz2fb9PnXIB3tM7u6f783vft/v9tVn57UxFMVKpr3Ea5VCu4GtcFR9p8KHcSMfZ+WVuko+06y+7yX60/EOZ"
+    "wu80/Nu5Kj5S71CumuNs+2ClD1VwUhqnqZ3/bqLzdqLz3w09/zXN89+N9rGrPP/dpD/a+Oe/M0Vn7NTOfzfJP67VDDOrs3+a"
+    "H9tVUZBKXJlz/hdxc/ttV6q/Jtef85/z39vzX4oZ+zP2Z+zP2J+xf2hj/+75b6sqSoujv0ror8XTf2q/fze3sY9z8xv7uNmN"
+    "/RdM/wrPsVnqP+PTrCr9J4RxgvPfVTL3tTOYRM9Yf1PisjSLp39Vk2gzW/1NicuyguHPPPQf6/yfv/7VT6Nnov+457+rbBox"
+    "lv6zmEZPTf9hBQD90R/90R/9PdY/twCgP/qjP/qjv9/6Dy4A6I/+6I/+6O+9/gMKAPqjP/qjP/qHoP/OAoD+6I/+6I/+geiv"
+    "0/sAyl786I/+6I/+6O+F/qPtA0B/9Ed/9Ed/b/SXFDP2R3/0R3/0D1D/sjMA9Ed/9Ed/9PdMfxX2AkJ/9Ed/9Ed///Q3ZWYA"
+    "6I/+6I/+6O/f2L9ELyD0R3/0R3/0905/U9wLCP3RH/3RH/391T+/FxD6oz/6oz/6e61/Ti8g9Ed/9Ed/9Pdd/0G9gNAf/dEf"
+    "/dE/AP139QJCf/RHf/RH/zD0l1y8sO/1RX/0R3/0R//p6b9tBoD+6I/+6I/+IemvEXoBoT/6oz/6o79H+kuKGfujP/qjP/oH"
+    "qH+5XkDoj/7oj/7o75f+pkwBQH/0R3/0R3//xv7d/2bRH/3RH/3RPyj9TeESEPqjP/qjP/p7qL8r7AWE/uiP/uiP/l7rn9ML"
+    "CP3RH/3RH/19139QLyD0R3/0R3/0D0D/Xb2A0B/90R/90T8M/fsKAPqjP/qjP/qHo/9WAUB/9Ed/9Ef/oPTvFQD0R3/0R3/0"
+    "D01/SRb90R/90R/9A9R/+z0A9Ed/9Ed/9A9IfzO8FQT6oz/6oz/6+6q/pJixP/qjP/qjf4D6D2sGh/7oj/7oj/4e61/UCwj9"
+    "0R/90R/9PdV/aC8g9Ed/9Ed/9PdX//xeQOiP/uiP/ujvtf45vYDQH/3RH/3R33f9B/UCQn/0R3/0R/8A9N/VCwj90R/90R/9"
+    "w9C/vxcQ+qM/+qM/+gej/7ZeQOiP/uiP/ugfkv6bS0Doj/7oj/7oH5j+RrLoj/7oj/7oH6D+Gt4MDv3RH/3RH/191V+usBcQ"
+    "+qM/+qM/+vuof1EvIPRHf/RHf/T3VP+hvYDQH/3RH/3R31/983sBoT/6oz/6o7/X+uf0AkJ/9Ed/9Ed/3/Uf1AsI/dEf/dEf"
+    "/QPQf1cvIPRHf/RHf/QPQ//+XkDoj/7oj/7oH4z+23oBoT/6oz/6o39I+hfsBEZ/9Ed/9Ed/X/U3chb90R/90R/9A9S/eAaA"
+    "/uiP/uiP/l7qX64ZHPqjP/qjP/p7p/+wAoD+6I/+6I/+Hutf1AwO/dEf/dEf/T3Vf2gzOPRHf/RHf/T3V//8ZnDoj/7oj/7o"
+    "77X+Oc3g0B/90R/90d93/SXFO78T+qM/+qM/+geg/64lIPRHf/RHf/QPQ39JMWN/9Ed/9Ef/APXfNgNAf/RHf/RH/5D037oH"
+    "gP7oj/7oj/7h6G96BYCxP/qjP/qjf2Bj/4H7ANAf/dEf/dHfc/3NoCUg9Ed/9Ed/9A9Df9c3A0B/9Ed/9Ef/UMb+uTeB0R/9"
+    "0R/90d/vsf/pAsDYH/3RH/3RPzj9c3oBoT/6oz/6o7/v+g/qBYT+6I/+6I/+Aehf/E5g9Ed/9Ed/9PdS//5eQOiP/uiP/ugf"
+    "jP5lZwDoj/7oj/7o75n+eb2A0B/90R/90d9n/U2ZGQD6oz/6oz/6+zf2L14CQn/0R3/0R3//9DeFBQD90R/90R/9PdY/twCg"
+    "P/qjP/qjv9/6Dy4A6I/+6I/+6O+9/gMKAPqjP/qjP/qHoP/QXkDoj/7oj/7o76/+fQUA/dEf/dEf/cPRf6sAoD/6oz/6o39Q"
+    "+vcKAPqjP/qjP/qHpr8ki/7oj/7oj/4B6t9/Exj90R/90R/9g9HfbBUA9Ed/9Ed/9A9J/80ZAPqjP/qjP/oHpr8ki/7oj/7o"
+    "j/4B6l+uFxD6oz/6oz/6e6e/nLPoj/7oj/7oH6D+Rb2A0B/90R/90d9T/Yf2AkJ/9Ed/9Ed/f/XP7wWE/uiP/uiP/l7rn9ML"
+    "CP3RH/3RH/19139QLyD0R3/0R3/0D0D/Xb2A0B/90R/90T8M/Ye9FB790R/90R/9PdbfFBYA9Ed/9Ed/9PdS/4IZAPqjP/qj"
+    "P/r7qv+wAoD+6I/+6I/+Hus/pBcQ+qM/+qM/+vus/+ACgP7oj/7oj/7e6z+wFxD6oz/6oz/6+6//7l5A6I/+6I/+6B+E/jt6"
+    "AaE/+qM/+qN/KPpv7wWE/uiP/uiP/gHpn98LCP3RH/3RH/291l9SzNgf/dEf/dE/QP0HPQaK/uiP/uiP/gHov6sXEPqjP/qj"
+    "P/qHoX//DAD90R/90R/9g9F/WwFAf/RHf/RH/5D03ywA6I/+6I/+6B+Y/pIs+qM/+qM/+geof14zOPRHf/RHf/T3XH+5Ac3g"
+    "0B/90R/90d9//Xc3g0N/9Ed/9Ef/IPSXFE9KLfqjP/qjP/rvQf1V+FJ49Ed/9Ed/9PdS/24vIPRHf/RHf/QPTv+yMwD0R3/0"
+    "R3/090z/rXsA6I/+6I/+6B+O/qbMDAD90R/90R/9/Rv7Fy8BoT/6oz/6o79/+pvCAoD+6I/+6I/+HuufWwDQH/3RH/3R32/9"
+    "S/cCQn/0R3/0R3+/9B9QANAf/dEf/dE/BP1L9AJCf/RHf/RHfx/1V0EvIPRHf/RHf/T3VH/JWZU4ydAf/dEf/dHfM/3zewGh"
+    "P/qjP/qjv9f657SCQP9Z6W8GfUXvUGbY9yz1sbcfwYx/nN5Pd/popoqzP/+DjfMvO/BoY3uE/ugfhv6DCgD6T19/YxQZSWol"
+    "jP2nNfaPrWqR0kyZQ3/0R//B13WM/jPQ32z+3zhSkqqT6NGmM0Y/e8hY0/9lbmZnv8rNIlyhyVXp3/9lJU+Z3Ca3xzfcIyfd"
+    "SsMs1VSL5KQsQ3/0R/+8bqDoP82xf2TVSvTIKXdg2fzUfv2rq+L9Db30mXE9Gv5ZR3Gwysz3W090sWWZrNXX/i574PvZ3/4o"
+    "u+9v02NrLrJm/5KMUZrlPfOG/ugfiv5bqxFn/2YH/aeqf2yVpjq24Z70ePOiZ0RX/Ly96Ofsal1kNnnkpPuTB5IHvp999puJ"
+    "k85YMZ0U/dEf/fMLAPpXpX/N6uiaDi7rjc+PXnVpfGil978nmSRFZprjbKeQ013zibdNsL743fR9f9X5y2+kZx80RtvuDaA/"
+    "+gepvyRz9n/sMPafhv7WyBodXXNXnWff9Pz4OYdt130rGTu35ZUQK4FT6hQZGSPn9O5Pd973uc5GRyt1pZkkN3T0g/7o763+"
+    "AwoA+lelf5Zpve2uf1p0+ytqxqiTKo5wf57prv5bq3u+k/6bD7WOb2i1rrT/ISH0R/9w9B/eCwj9x9VfypzSzH34pvodr6w5"
+    "Kc1UQ/95J7KyVkmqy8+P7v7N5aufao+tZdvXiNAf/QPS30luswAY9K/uiU9rtdZ0H7yhfs0FNs1kjSILv4uSOFKaaf+yue2G"
+    "pcvPj46vu24NQH/0D2rsP+SFMOg/wTM/kR495V50YXTVeTZJZaF/IacC3X+aN19fjyOTpLIG/dE/rLH/6cVqxv5VPvHZvev7"
+    "nl+pJakiln0Wex5w4ROjD/xqY62F/ugfkv75MwD0H//st1KaaX/D/Lvr4tjKGPRf9HlAmuny8+N/fFG01hy2TIf+6O+l/jsK"
+    "APpPttc30tE19+Zrokt+ziYp6/57INbIOb3tZY2zD5lWImPQH/1D0b+79mPRv5Kz30itjp70ePPyX4gzpyhC1z2QbmeIRs28"
+    "4vJ4o+2sQX/0D2XsP+QmMPqPfPZHkR5bd//kwujQsrKMxZ+9tBBkjP7Fs2sHV2yS9k0C0B/9fdXfbCsAbrSew+g/6COlmQ4s"
+    "68qn2F4jfrJ3JgFZpn1L5lmH7fq2SQD6o7/3+ufOANB/tP7+UifRzxw0l55rJR793GPJnOJIzz0v6mzOANAf/UPQf3ABQP9R"
+    "f7Qo0omme/FFkZGSlPWfvbcKJOn6C+OfPmTbnfw9AeiP/n7pP6AAoP94P5oxOrDEkz97OMt1LdfzrmX0R38P9R/eCwj9y77X"
+    "t9XRzx4yL7kk7s4GiPbabYAk1VLdvPhZ8amWG1DF0R/9fdS/rwCg/yQ/mjVairF0b5eBejzoikZ/9PdU/60CgP6a+CNlYb+A"
+    "RV68OQD90T8c/XsFAP0n15/4+VIx9Ed/f/XvNYNDf/Qn6I/+oemfvxMY/VXpRUvQH/3Rf8H0N4MLAPqP9Hs0Mi70N7CjP/qj"
+    "/57Tf9AMAP2ncyER9Ed/9F8o/SXF6I/+ZPebktAf/b3Xv38GgP7jXUgs/3sX9Ef/EPTfNgNAf8b+RDJG1iib/BXBporzf/NQ"
+    "1TyG4GTKfaYR9DdVUOvyO3Cg/zT13ywA6D+J/k7cApYvbUGTtPeHsf8sx/71uNeHNc0k1/fN0H96+kuK0Z+xP+lmqaZDK+bA"
+    "skmy3JPSlLhmqxqw79LfzE9/Mz39M6cfHc0yJ2u0umR6PTnUfbES+k9R/76bwOg/1oVENfAhcSRJL7+i/pLLasbwrzrTdFL9"
+    "2b3tdqI005/d22529OPHsjjSviVFVmlWuECE/uMvV8boj/6km3qsesw9/Tnkldc0ev/h6vpGW39+f/tr/ye55xudVkf7V0w9"
+    "VpYNvtjQf8KbVTH6oz8puvbJdJNmvTvwyw2z3NArr2m88prG/d/uPPC99K4H2v/34ezgqunOBtC/Qv0lxeiP/mT7U0BEc1qC"
+    "O81J5mStLr2gdukFtVde0/if97Ruv6t1fM2dsd90kv5rFv0n0F+5vYDQf0T9cYOQSgqwMYqsjJRlSlIdXDU3Xbf0ztevPvtI"
+    "/KOjrvuc7lRaeIWnvylTANAf/QmZfaxVHMlJSapLnhK/5+Z9b/lnS8ao1VZk+7Zto/+4b/Z1Fv0n1591A0Kmtys7jpRlck6v"
+    "uX7pba9Z2bdi1ptuyPu30b+k/gVLQOhfRn9rlKRKM+YBhExxNmCtklTPPlL78/+y/8qn1x494Wox+k+k/7ACgP4l9W9nMsa9"
+    "62X1lboyRxkgRNO7V5xm2rds3varq9deUvvJY+703WP0H0P/3AKA/qVWfqTUKUvdh25qXHWedSp7e4oQMl4iq8zJGL39davX"
+    "XlI7drJXAwz6j67/4AKA/iXv+lqrtab74E2NK59ikxT9CZlF7GaDiLf/2uqlR+LjazvnAehfUv8BBQD9S+ofR3r0lHvRhdHz"
+    "zrNJqpKnICGkmhqQyVq9/oVL9cikafGDGOg/8INa9B9D/8jq2Jq76rzotn9ZT1NF6E/IbBNFSjM9/UnxO//1ylrTof8Y+m8V"
+    "AIP+ozzvnzntXzJvvS6Obdl27YSQyu8HpKmefaR27SX1jZbyHgxF/yGQ2vK9UdC/m1qsh4+7N/1ifPE5NkkVWa5EQjSvx0Od"
+    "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"
+    "DKtFuu97qTE8kU3IwhUASd99qPPjo2kc7yYE/Qfv97LoX0Z/SWmq/Uvms99I7v9eYi2TAEK0aPvsPvTx9XZn9/gM/XN3+1r0"
+    "L6N/r1patTvuvu+mRf+yhJCZDv+t1XrTfef7ycqy6b820X9YrweL/iX17z4LdGDFfOIryfF1N2pLL0KIpnbv1zl94vMbx09l"
+    "Ud+Fif4FnX4s+pfUv/ufGzX93cPZR+/tWMMqECGLMvxvddyffqa5tGTRf6QO/xb9RzpUmumMfeb3P9X++kNpHFEDCJl/ATBG"
+    "b3//qUeOZfWt27/oX6rLp0X/kQ7Vfdrs1IZ711+0N1qu+3ZDQojmtPhjjL78v9ufu7+1smw2n/5E/7I9nu1YZAeqvzYfBzpr"
+    "v/nM3yQf+kKHSQAh8138aSfulveebDQMKz9jvN3LSm7Id0P/gV/TSXT2IfPf/rL9xW8nEY+EEjIP/bNMzZa75b0nT627Wm/x"
+    "B/1He7+LZew/xqGcZIyaHb3lD1rtxEVWGTWAkBkmTRVF+pPPbHzyC83Vle7iD/qP+nav/AKA/qZo8XG1rlMb7i1/0OouRGbc"
+    "DCBkVvrHsb7yrfZH7tw4+6woTdF/HP0LewGh/9CzMNNKQ594oPPG92+4zf+FEDLVdBJFkb7yrfZv/O6J7is6nEP/cfQfXADQ"
+    "v/xHSjOdfcj8xVeTN75vwxpxP4AQTXPd3znVYj3wzfZv/O6JyJp6Df3H119S9LjL/j36j6e/NteC9i+bb/4g+/pD2RPOtP/g"
+    "cba7FsQb5AmpMGkma5U5feTO9ds+suacqdWUZeg/vv55vYDQf7SPlKQ6c5+577vJTb+3cfe3Emtk2CdMSKUD/8jq1Lr7rdtO"
+    "vOu/rzkpjtF/Uv0lmfP+7Rr6V/CRpNgqSbXWdNddVPutlzUOrJjuiWusmAwQMvaznlEkSX/9N+3fed/Jk2tudcWkiRx3fSfW"
+    "f6sAoP+E+nePZoyMtNHWwRVzy8sbVz413pq9GhaFCCnnvuQymc1L5uSae8cdJ+/+X+1GTbUaT3xWpn+vAKB/Jfqf/prIqtVx"
+    "SapLz4tuvLr+9HOi1SVzerHodCWgHhCyA4ksk4yizZXpYyeyT93T/Phnm48cy5aXzOZXon81+ksy528uAaF/Jfr3vt44I53Y"
+    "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"
+    "TkSuQmCC"
+))
+MANIFEST = json.dumps({
+    "name": "Phone Share", "short_name": "Phone Share", "start_url": "/", "scope": "/",
+    "display": "standalone", "background_color": "#0b0b0f", "theme_color": "#0b0b0f",
+    "icons": [{"src": "/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}],
+}).encode()
+
+LOGIN_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0f"><title>Phone Share</title>
+<link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">
+<style>
+:root{--bg:#0b0b0f;--card:#1c1c22;--txt:#f2f2f7;--mut:#8e8e99}
+@media (prefers-color-scheme:light){:root{--bg:#f2f2f7;--card:#fff;--txt:#111;--mut:#6b6b76}}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+background:var(--bg);color:var(--txt);font:16px -apple-system,system-ui,sans-serif}
+form{background:var(--card);padding:28px 24px;border-radius:22px;text-align:center;width:min(86vw,320px)}
+img{width:64px;height:64px;border-radius:15px}h1{font-size:20px;margin:10px 0 4px}p{color:var(--mut);margin:0 0 18px;font-size:14px}
+input{width:100%;box-sizing:border-box;font-size:28px;letter-spacing:10px;text-align:center;padding:12px;
+border-radius:12px;border:0;background:var(--bg);color:var(--txt)}
+button{margin-top:14px;width:100%;font:600 17px -apple-system,system-ui;padding:13px;border:0;border-radius:12px;
+background:#0a84ff;color:#fff}.err{color:#ff453a;min-height:20px;margin-top:10px;font-size:14px}
+</style></head><body>
+<form method="post" action="/login"><img src="/icon.png" alt=""><h1>Phone Share</h1>
+<p>Enter the PIN shown in Termux</p>
+<input name="pin" inputmode="numeric" autocomplete="one-time-code" autofocus>
+<button>Open</button><div class="err">__MSG__</div></form></body></html>"""
+
+APP_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0f"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Phone Share">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">
+<title>Phone Share</title>
+<style>
+:root{--bg:#0b0b0f;--card:#16161c;--card2:#22222a;--line:#24242c;--txt:#f2f2f7;--mut:#8e8e99;--acc:#0a84ff;--sel:#0a84ff2e;--ok:#30d158;--bad:#ff453a}
+@media (prefers-color-scheme:light){:root{--bg:#f2f2f7;--card:#fff;--card2:#e5e5ea;--line:#dcdce2;--txt:#111;--mut:#6b6b76;--sel:#0a84ff1f}}
+[hidden]{display:none!important}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.35 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+body.noscroll{overflow:hidden}
+header{position:sticky;top:0;z-index:5;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;
+background:color-mix(in srgb,var(--bg) 80%,transparent);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-bottom:1px solid var(--line)}
+.row{display:flex;gap:8px;align-items:center}.row+.row{margin-top:10px}
+#crumbs{flex:1;min-width:0;display:flex;gap:6px;align-items:center;overflow-x:auto;white-space:nowrap;scrollbar-width:none;font-weight:700;font-size:18px}
+#crumbs::-webkit-scrollbar{display:none}#crumbs a{color:var(--acc);text-decoration:none}
+#crumbs .sep{color:var(--mut);font-weight:400}#crumbs .tag{font-size:12px;font-weight:600;background:var(--acc);color:#fff;border-radius:6px;padding:2px 6px}
+button,select,.btn{font:inherit;border:0;border-radius:10px;padding:8px 12px;background:var(--card2);color:var(--txt);text-decoration:none;cursor:pointer;white-space:nowrap}
+button:disabled{opacity:.4}.primary{background:var(--acc);color:#fff;font-weight:600}
+.ghost{background:transparent;color:var(--acc);font-weight:600;padding:8px 6px}
+.icon{width:38px;height:38px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-size:17px}
+input[type=search]{flex:1;min-width:0;font:inherit;font-size:16px;padding:8px 12px;border-radius:10px;border:0;background:var(--card2);color:var(--txt);outline:none;height:38px}
+main{padding:8px 8px calc(110px + env(safe-area-inset-bottom))}
+.it{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;cursor:pointer}
+.th{position:relative;display:flex;align-items:center;justify-content:center;background:var(--card2);overflow:hidden;flex:none}
+.th img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.nm{flex:1;min-width:0}.t1{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.t2{color:var(--mut);font-size:12.5px;margin-top:2px}
+.list .it{display:flex;align-items:center;gap:12px;padding:8px;border-radius:12px}
+.list .it+.it{border-top:1px solid var(--line)}
+.list .th{width:46px;height:46px;border-radius:9px;font-size:24px}.list .chev{color:var(--mut);font-size:20px}
+.list .badge{display:none}
+.grid,.tl{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:6px}
+.tl{grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:3px}
+.grid .it,.tl .it{position:relative;display:flex;flex-direction:column;gap:4px}
+.grid .it{padding-bottom:4px}.grid .th{width:100%;aspect-ratio:1;border-radius:10px;font-size:40px}
+.tl .th{width:100%;aspect-ratio:1;border-radius:4px;font-size:30px}.tl .nm,.tl .chev{display:none}
+.grid .t1{font-size:12px;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;padding:0 2px}
+.grid .t2,.grid .chev{display:none}
+.sec{grid-column:1/-1;position:sticky;top:var(--hh,110px);z-index:2;padding:14px 4px 6px;font-weight:700;font-size:17px;
+background:linear-gradient(var(--bg) 70%,transparent)}.sec span{color:var(--mut);font-weight:500;font-size:13px;margin-left:6px}
+.badge{position:absolute;right:5px;bottom:5px;background:#000b;color:#fff;font-size:10.5px;font-weight:600;border-radius:6px;padding:2px 5px;z-index:1}
+.ck{display:none;width:24px;height:24px;border-radius:50%;border:2px solid var(--mut);flex:none;align-items:center;justify-content:center;color:#fff;font-size:13px;font-weight:700}
+.selecting .ck{display:flex}
+.grid .ck,.tl .ck{position:absolute;top:6px;left:6px;z-index:2;border-color:#fff;background:#0005}
+.it.on .ck{background:var(--acc);border-color:var(--acc)}.it.on .ck::after{content:"✓"}
+.list .it.on{background:var(--sel)}.grid .it.on .th,.tl .it.on .th{outline:3px solid var(--acc);outline-offset:-3px}
+.empty{grid-column:1/-1;text-align:center;color:var(--mut);padding:70px 20px;font-size:15px}.empty div{font-size:48px;margin-bottom:8px}
+.more{grid-column:1/-1;height:40px}
+.bar{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;gap:8px;align-items:center;
+padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:color-mix(in srgb,var(--bg) 82%,transparent);
+-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-top:1px solid var(--line)}
+.bar[hidden]{display:none}#selInfo{flex:1;min-width:0;font-size:13.5px;color:var(--mut)}
+#up{flex-direction:column;align-items:stretch;gap:6px}#up .top{display:flex;gap:8px;align-items:center}
+#upTxt{flex:1;min-width:0;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.prog{height:6px;border-radius:3px;background:var(--card2);overflow:hidden}.prog div{height:100%;width:0;background:var(--acc);transition:width .2s}
+#upSub{font-size:12px;color:var(--mut)}
+#menu{position:fixed;z-index:30;right:10px;min-width:230px;background:var(--card);border-radius:14px;box-shadow:0 10px 40px #0008;padding:6px;border:1px solid var(--line)}
+#menu[hidden]{display:none}#menu button{display:flex;width:100%;gap:10px;background:transparent;text-align:left;padding:10px 12px;border-radius:9px}
+#menu button:active{background:var(--card2)}#menu .lbl{font-size:12px;color:var(--mut);padding:8px 12px 2px}
+#menu .on::after{content:"✓";margin-left:auto;color:var(--acc);font-weight:700}#menu hr{border:0;border-top:1px solid var(--line);margin:4px 6px}
+#scrim{position:fixed;inset:0;z-index:29}#scrim[hidden]{display:none}
+#toast{position:fixed;left:50%;bottom:calc(110px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#2c2c34;color:#fff;
+padding:10px 16px;border-radius:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:40;font-size:14px;max-width:90vw;text-align:center}
+#toast.show{opacity:1}
+#viewer{position:fixed;inset:0;z-index:20;background:#000;color:#fff;display:flex;flex-direction:column}
+#viewer[hidden]{display:none}
+.vtop{display:flex;align-items:center;gap:8px;padding:calc(env(safe-area-inset-top) + 8px) 10px 8px}
+#vTitle{flex:1;min-width:0;text-align:center;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#viewer button,#viewer .btn{background:#ffffff24;color:#fff}
+#vStage{flex:1;min-height:0;position:relative;display:flex}
+#vBody{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;overflow:hidden}
+#vBody img,#vBody video{max-width:100%;max-height:100%;object-fit:contain}#vBody video{width:100%;height:100%;background:#000}
+#vBody pre{align-self:stretch;flex:1;margin:0;padding:14px;overflow:auto;white-space:pre-wrap;word-break:break-word;font:13px/1.5 ui-monospace,Menlo,monospace;background:#0e0e12;color:#ddd;-webkit-user-select:text;user-select:text}
+.nav{position:absolute;top:50%;transform:translateY(-50%);width:42px;height:64px;padding:0!important;font-size:30px;z-index:3;border-radius:12px}
+#vPrev{left:6px}#vNext{right:6px}.nav[hidden]{display:none}
+.vbot{display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;padding:10px 10px calc(12px + env(safe-area-inset-bottom))}
+.vinfo{color:#999;font-size:13px;width:100%;text-align:center}
+.msg{text-align:center;color:#bbb;padding:24px;line-height:1.5;max-width:420px}.msg .big{font-size:72px;margin-bottom:6px}
+.msg .prog{margin:14px auto 0;width:220px}
+</style></head><body>
+<header id="hdr">
+  <div class="row"><div id="crumbs"></div><button id="upBtn" class="icon" aria-label="Upload here">⬆︎</button><button id="selBtn" class="ghost">Select</button></div>
+  <div class="row"><input id="q" type="search" placeholder="Search" autocomplete="off"><button id="viewBtn" class="icon" aria-label="Toggle view">☰</button><button id="menuBtn" class="icon" aria-label="More">⋯</button></div>
+</header>
+<main id="list"></main>
+<footer id="selbar" class="bar" hidden><span id="selInfo"></span><button id="selAll">All</button><button id="zipBtn" class="primary">Download ZIP</button></footer>
+<footer id="up" class="bar" hidden><div class="top"><span id="upTxt"></span><button id="upCancel">Cancel</button></div><div class="prog"><div id="upBar"></div></div><div id="upSub"></div></footer>
+<div id="scrim" hidden></div><div id="menu" hidden></div>
+<div id="viewer" hidden>
+  <div class="vtop"><button id="vClose" aria-label="Close">✕</button><div id="vTitle"></div><a id="vDl" class="btn" aria-label="Download">⬇︎</a></div>
+  <div id="vStage"><div id="vBody"></div><button id="vPrev" class="nav">‹</button><button id="vNext" class="nav">›</button></div>
+  <div class="vbot" id="vBot"></div>
+</div>
+<form id="zipForm" method="post" action="/zip" hidden></form>
+<input id="fileIn" type="file" multiple hidden>
+<div id="toast"></div>
+<script>
+const TOKEN="__TOKEN__",READONLY=!!"__RO__";
+const $=s=>document.querySelector(s);
+const store={get(k,d){try{const v=localStorage.getItem(k);return v===null?d:v}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+const S={path:'',mode:'files',items:[],view:store.get('view','grid'),sort:store.get('sort','name'),q:'',selecting:false,sel:new Set()};
+const ICON={dir:'📁',image:'🖼️',video:'🎬',audio:'🎵',pdf:'📕',text:'📝',archive:'🗜️',other:'📄'};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const enc=p=>p.split('/').map(encodeURIComponent).join('/');
+const join=(a,b)=>a?a+'/'+b:b;
+const relOf=it=>it.r||join(S.path,it.n);
+const rawUrl=(rel,dl)=>'/raw/'+enc(rel)+(dl?'?dl=1':'');
+const absUrl=rel=>location.origin+'/raw/'+enc(rel)+(TOKEN?'?k='+TOKEN:'');
+const extOf=n=>n.includes('.')?n.split('.').pop().toLowerCase():'';
+function human(n){const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(n<10?1:0):n)+' '+u[i]}
+const fmtDate=t=>new Date(t*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
+function toast(m,ms){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove('show'),ms||2400)}
+if(READONLY)$('#upBtn').hidden=true;
+
+/* ---------- loading & routing:  #/path   or  #/path?photos ---------- */
+let loadSeq=0;
+async function load(path,mode){
+  const seq=++loadSeq;
+  if(mode==='photos'){$('#list').className='';$('#list').innerHTML='<div class="empty"><div>⏳</div>Collecting photos & videos…</div>'}
+  let r;
+  try{r=await fetch((mode==='photos'?'/api/media':'/api/list')+'?p='+encodeURIComponent(path),{cache:'no-store'})}
+  catch(e){toast('Phone not reachable – is the server running?');return}
+  if(seq!==loadSeq)return;
+  if(r.status===401){location.href='/';return}
+  if(!r.ok){toast(r.status===403?'No permission for this folder':'Folder not found');return}
+  const d=await r.json();
+  S.path=d.path;S.mode=mode;S.items=d.items;S.sel.clear();S.q='';$('#q').value='';
+  if(d.truncated)toast('Showing the first '+d.items.length+' items');
+  render();scrollTo(0,0);
+}
+function hashFor(path,mode){return '#/'+enc(path)+(mode==='photos'?'?photos':'')}
+function go(path,mode){const h=hashFor(path,mode||'files');if(location.hash===h)load(path,mode||'files');else location.hash=h}
+function route(){let h=location.hash.replace(/^#\/?/,''),mode='files';
+  if(h.endsWith('?photos')){mode='photos';h=h.slice(0,-7)}
+  try{h=decodeURIComponent(h)}catch(e){}load(h,mode)}
+addEventListener('hashchange',route);
+
+/* ---------- rendering (incremental, so huge folders stay fast) ---------- */
+function visible(){
+  const q=S.q.trim().toLowerCase();
+  let a=S.items.filter(it=>!q||it.n.toLowerCase().includes(q));
+  if(S.mode==='photos')return a;  // already newest first
+  const nat=(x,y)=>x.n.localeCompare(y.n,undefined,{numeric:true,sensitivity:'base'});
+  const cmp={name:nat,new:(x,y)=>y.m-x.m||nat(x,y),old:(x,y)=>x.m-y.m||nat(x,y),
+    big:(x,y)=>y.s-x.s||nat(x,y),type:(x,y)=>(x.k||'').localeCompare(y.k||'')||nat(x,y)}[S.sort]||nat;
+  return a.sort((x,y)=>(y.d-x.d)||cmp(x,y));
+}
+let VIS=[],shown=0,io=null;const BATCH=240;
+const monthKey=t=>{const d=new Date(t*1000);return d.getFullYear()*12+d.getMonth()};
+const monthName=t=>new Date(t*1000).toLocaleDateString(undefined,{month:'long',year:'numeric'});
+function itemHTML(it,i){
+  const kind=it.d?'dir':it.k;
+  const img=(!it.d&&it.t)?`<img loading="lazy" decoding="async" src="/thumb/${enc(relOf(it))}?v=${it.m}" onerror="this.remove()">`:'';
+  const badge=it.d?'':it.k==='video'?'<span class="badge">▶</span>':(it.k!=='image'&&extOf(it.n)&&extOf(it.n).length<6)?`<span class="badge">${esc(extOf(it.n).toUpperCase())}</span>`:'';
+  const meta=it.d?'Folder':`${human(it.s)} · ${fmtDate(it.m)}`;
+  return `<div class="it${S.sel.has(relOf(it))?' on':''}" data-i="${i}"><span class="ck"></span><div class="th">${ICON[kind]||'📄'}${img}${badge}</div><div class="nm"><div class="t1">${esc(it.n)}</div><div class="t2">${meta}</div></div><span class="chev">${it.d?'›':''}</span></div>`;
+}
+let counts={};
+function renderMore(){
+  const L=$('#list'),end=Math.min(VIS.length,shown+BATCH);let h='';
+  for(let i=shown;i<end;i++){const it=VIS[i];
+    if(S.mode==='photos'&&(i===0||monthKey(VIS[i-1].m)!==monthKey(it.m)))
+      h+=`<div class="sec">${esc(monthName(it.m))}<span>${counts[monthKey(it.m)]}</span></div>`;
+    h+=itemHTML(it,i)}
+  const old=L.querySelector('.more');if(old)old.remove();
+  L.insertAdjacentHTML('beforeend',h+(end<VIS.length?'<div class="more"></div>':''));
+  shown=end;const m=L.querySelector('.more');if(m)io.observe(m);
+}
+function render(){
+  const parts=S.path?S.path.split('/'):[];
+  let c=[parts.length?'<a href="#/">Home</a>':'<span>Home</span>'];
+  parts.forEach((p,i)=>{c.push('<span class="sep">›</span>');
+    c.push(i===parts.length-1&&S.mode!=='photos'?`<span>${esc(p)}</span>`:`<a href="${hashFor(parts.slice(0,i+1).join('/'),'files')}">${esc(p)}</a>`)});
+  if(S.mode==='photos')c.push('<span class="tag">Photos</span>');
+  const cr=$('#crumbs');cr.innerHTML=c.join('');cr.scrollLeft=1e6;
+  document.title=(parts[parts.length-1]||'Home')+' · Phone Share';
+  $('#viewBtn').textContent=S.view==='grid'?'☰':'▦';$('#viewBtn').hidden=S.mode==='photos';
+  $('#q').placeholder=S.mode==='photos'?'Search photos & videos':'Search this folder';
+  document.documentElement.style.setProperty('--hh',$('#hdr').offsetHeight+'px');
+  VIS=visible();counts={};if(S.mode==='photos')for(const it of VIS){const k=monthKey(it.m);counts[k]=(counts[k]||0)+1}
+  const L=$('#list');L.className=(S.mode==='photos'?'tl':S.view==='grid'?'grid':'list')+(S.selecting?' selecting':'');
+  if(io)io.disconnect();io=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting))renderMore()},{rootMargin:'800px'});
+  shown=0;L.innerHTML='';
+  if(!VIS.length){L.innerHTML=`<div class="empty"><div>${S.q?'🔍':S.mode==='photos'?'🖼️':'📭'}</div>${S.q?'No matches':S.mode==='photos'?'No photos or videos here':'This folder is empty'}</div>`}
+  else renderMore();
+  updateBar();
+}
+function updateBar(){
+  $('#selBtn').textContent=S.selecting?'Done':'Select';$('#selbar').hidden=!S.selecting||!$('#up').hidden;
+  if(!S.selecting)return;
+  let n=0,sz=0,dirs=0;for(const it of S.items)if(S.sel.has(relOf(it))){n++;if(it.d)dirs++;else sz+=it.s}
+  $('#selInfo').textContent=n?`${n} selected · ${human(sz)}${dirs?` + ${dirs} folder${dirs>1?'s':''}`:''}`:'Tap items to select';
+  $('#zipBtn').disabled=!n;$('#selAll').textContent=(n&&n>=VIS.length)?'None':'All';
+}
+function setSelecting(on){S.selecting=on;if(!on)S.sel.clear();render()}
+
+/* ---------- menu ---------- */
+function openMenu(){
+  const sorts=[['name','Name (A–Z)'],['new','Newest first'],['old','Oldest first'],['big','Largest first'],['type','Type']];
+  let h='';
+  if(S.mode==='files'){h+='<div class="lbl">Sort by</div>'+sorts.map(([k,l])=>`<button data-sort="${k}" class="${S.sort===k?'on':''}">${l}</button>`).join('')+'<hr>'}
+  h+=S.mode==='photos'?'<button data-act="files">📁  Back to folders</button>':'<button data-act="photos">📅  Photos timeline</button>';
+  h+='<button data-act="zip">🗜  Download this folder (ZIP)</button>';
+  if(!READONLY)h+='<button data-act="upload">⬆︎  Upload files here</button>';
+  h+='<button data-act="refresh">↻  Refresh</button>';
+  const m=$('#menu');m.innerHTML=h;m.style.top=($('#hdr').offsetHeight+4)+'px';m.hidden=false;$('#scrim').hidden=false;
+}
+function closeMenu(){$('#menu').hidden=true;$('#scrim').hidden=true}
+$('#menuBtn').onclick=openMenu;$('#scrim').onclick=closeMenu;
+$('#menu').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;closeMenu();
+  if(b.dataset.sort){S.sort=b.dataset.sort;store.set('sort',S.sort);render();return}
+  const a=b.dataset.act;
+  if(a==='photos')go(S.path,'photos');else if(a==='files')go(S.path,'files');
+  else if(a==='zip')downloadZip([S.path||'.']);else if(a==='upload')$('#fileIn').click();else if(a==='refresh')load(S.path,S.mode)});
+
+/* ---------- interactions ---------- */
+$('#q').addEventListener('input',e=>{S.q=e.target.value;render()});
+$('#viewBtn').onclick=()=>{S.view=S.view==='grid'?'list':'grid';store.set('view',S.view);render()};
+$('#selBtn').onclick=()=>setSelecting(!S.selecting);
+$('#selAll').onclick=()=>{const all=S.sel.size>=VIS.length;S.sel.clear();if(!all)VIS.forEach(it=>S.sel.add(relOf(it)));render()};
+$('#zipBtn').onclick=()=>downloadZip([...S.sel]);
+function downloadZip(paths){
+  if(!paths.length)return;const f=$('#zipForm');f.innerHTML='';
+  for(const p of paths){const i=document.createElement('input');i.type='hidden';i.name='p';i.value=p;f.appendChild(i)}
+  f.submit();toast('Preparing ZIP… confirm the download in Safari');
+}
+let lp=null,lpFired=false;const L=$('#list');
+L.addEventListener('touchstart',e=>{const el=e.target.closest('.it');if(!el)return;lpFired=false;
+  lp=setTimeout(()=>{lpFired=true;const it=VIS[+el.dataset.i];S.selecting=true;S.sel.add(relOf(it));
+    el.classList.add('on');L.classList.add('selecting');updateBar();if(navigator.vibrate)navigator.vibrate(10)},480)},{passive:true});
+['touchend','touchmove','touchcancel'].forEach(t=>L.addEventListener(t,()=>clearTimeout(lp),{passive:true}));
+L.addEventListener('contextmenu',e=>{if(e.target.closest('.it'))e.preventDefault()});
+L.addEventListener('click',e=>{
+  if(lpFired){lpFired=false;return}
+  const el=e.target.closest('.it');if(!el)return;const it=VIS[+el.dataset.i];
+  if(S.selecting){const r=relOf(it);S.sel.has(r)?S.sel.delete(r):S.sel.add(r);el.classList.toggle('on');updateBar();return}
+  if(it.d)go(join(S.path,it.n));else openViewer(it);
+});
+
+/* ---------- upload (iPhone -> phone) ---------- */
+const U={active:false,x:null,cancel:false};
+$('#upBtn').onclick=()=>$('#fileIn').click();
+$('#fileIn').addEventListener('change',e=>{const files=[...e.target.files];e.target.value='';if(files.length)upload(files)});
+$('#upCancel').onclick=()=>{U.cancel=true;if(U.x)U.x.abort()};
+addEventListener('beforeunload',e=>{if(U.active){e.preventDefault();e.returnValue=''}});
+function upload(files){
+  if(U.active){toast('An upload is already running');return}
+  const dir=S.path,total=files.reduce((a,f)=>a+f.size,0);let i=0,done=0,okN=0,fail=0;const t0=Date.now();
+  U.active=true;U.cancel=false;$('#up').hidden=false;updateBar();
+  const ui=(f,loaded)=>{const all=done+loaded,sec=(Date.now()-t0)/1000,sp=all/Math.max(sec,.1);
+    $('#upTxt').textContent=`Uploading ${Math.min(i,files.length)} of ${files.length} · ${f.name}`;
+    $('#upBar').style.width=(total?all*100/total:100)+'%';
+    $('#upSub').textContent=`${human(all)} of ${human(total)} · ${human(sp)}/s`+(sp>0&&total>all?` · ${Math.ceil((total-all)/sp)}s left`:'')};
+  const finish=()=>{U.active=false;U.x=null;$('#up').hidden=true;updateBar();
+    toast(U.cancel?`Upload cancelled (${okN} done)`:fail?`${okN} uploaded, ${fail} failed`:`✓ ${okN} file${okN>1?'s':''} uploaded`,3500);
+    if(S.path===dir&&S.mode==='files')load(dir,'files')};
+  const next=()=>{
+    if(U.cancel||i>=files.length)return finish();
+    const f=files[i++],x=new XMLHttpRequest();U.x=x;
+    x.open('POST','/upload?dir='+encodeURIComponent(dir));
+    x.setRequestHeader('X-Filename',encodeURIComponent(f.name));x.setRequestHeader('X-Mtime',String(f.lastModified||0));
+    x.upload.onprogress=e=>ui(f,e.loaded);
+    x.onload=()=>{if(x.status<300)okN++;else{fail++;try{toast(JSON.parse(x.responseText).error)}catch(e){}}done+=f.size;next()};
+    x.onerror=x.onabort=()=>{if(!U.cancel)fail++;done+=f.size;next()};
+    ui(f,0);x.send(f);
+  };
+  next();
+}
+
+/* ---------- viewer ---------- */
+const V={list:[],i:0,open:false,seq:0};
+function openViewer(it){V.list=VIS.filter(x=>!x.d);V.i=V.list.indexOf(it);
+  if(!V.open){history.pushState({viewer:1},'');V.open=true}
+  $('#viewer').hidden=false;document.body.classList.add('noscroll');show()}
+function stopMedia(){$('#vBody').querySelectorAll('video,audio').forEach(m=>{try{m.pause();m.removeAttribute('src');m.load()}catch(e){}})}
+function closeViewer(fromPop){if(!V.open)return;V.open=false;V.seq++;stopMedia();$('#vBody').innerHTML='';$('#vBot').innerHTML='';
+  $('#viewer').hidden=true;document.body.classList.remove('noscroll');if(!fromPop)history.back()}
+addEventListener('popstate',()=>{if(V.open)closeViewer(true)});
+const msg=(icon,html)=>`<div class="msg"><div class="big">${icon}</div>${html}</div>`;
+const videoTag=src=>`<video src="${src}" controls playsinline autoplay preload="metadata"></video>`;
+function show(){
+  const it=V.list[V.i];if(!it)return;const rel=relOf(it),B=$('#vBody'),seq=++V.seq,ext=esc(extOf(it.n));
+  stopMedia();$('#vTitle').textContent=it.n;$('#vDl').href=rawUrl(rel,1);
+  $('#vPrev').hidden=V.i<=0;$('#vNext').hidden=V.i>=V.list.length-1;
+  const vlc=`<a class="btn" href="vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(absUrl(rel))}">Open in VLC</a>`;
+  const copyBtn='<button data-copy>Copy link</button>';let extra='';
+  switch(it.k){
+    case 'image':B.innerHTML=it.w?`<img src="${rawUrl(rel)}" alt="">`:msg('🖼️',`Safari can't display .${ext} images.<br>Download it to open in another app.`);break;
+    case 'video':
+      if(it.w)B.innerHTML=videoTag(rawUrl(rel));
+      else if(it.x){B.innerHTML=msg('🎬',`.${ext} doesn't play in Safari directly.<br><br><button data-remux class="primary">▶ Play in Safari</button><br><br><small>The phone repackages it as MP4 (no quality loss).</small>`)}
+      else B.innerHTML=msg('🎬',`Safari can't play .${ext} videos.<br>Tap <b>Open in VLC</b> to stream it without downloading.`);
+      extra=vlc+copyBtn;break;
+    case 'audio':B.innerHTML=it.w?msg('🎵',`<audio src="${rawUrl(rel)}" controls autoplay style="width:min(86vw,460px)"></audio>`)
+        :msg('🎵',`Safari can't play .${ext} audio.`);extra=vlc+copyBtn;break;
+    case 'pdf':B.innerHTML=msg('📕',`PDF · ${human(it.s)}`);extra=`<a class="btn" href="${rawUrl(rel)}" target="_blank">Open PDF</a>`;break;
+    case 'text':B.innerHTML='<pre>Loading…</pre>';loadText(rel,seq);break;
+    default:B.innerHTML=msg(ICON[it.k]||'📄',`${(ext||'File').toUpperCase()} · ${human(it.s)}<br>No preview for this type.`);
+  }
+  $('#vBot').innerHTML=extra+`<div class="vinfo">${V.i+1} of ${V.list.length} · ${human(it.s)} · ${fmtDate(it.m)}</div>`;
+  const nx=V.list[V.i+1];if(nx&&nx.k==='image'&&nx.w){const im=new Image();im.src=rawUrl(relOf(nx))}
+}
+async function remux(){
+  const it=V.list[V.i],rel=relOf(it),seq=V.seq,B=$('#vBody');
+  B.innerHTML=msg('⚙️','<div id="rxTxt">Preparing video…</div><div class="prog"><div id="rxBar"></div></div>');
+  while(seq===V.seq){
+    let d;try{d=await (await fetch('/api/remux?p='+encodeURIComponent(rel),{cache:'no-store'})).json()}catch(e){d={state:'error',reason:'Lost connection to the phone'}}
+    if(seq!==V.seq)return;
+    if(d.state==='done'){B.innerHTML=videoTag('/remuxed/'+enc(rel));return}
+    if(d.state==='error'){B.innerHTML=msg('🎬',esc(d.reason||'Could not convert this video'));return}
+    $('#rxTxt').textContent=`Preparing video… ${d.pct}%`;$('#rxBar').style.width=d.pct+'%';
+    await new Promise(r=>setTimeout(r,1000));
+  }
+}
+async function loadText(rel,seq){
+  try{const r=await fetch(rawUrl(rel),{headers:{Range:'bytes=0-524287'}});const t=await r.text();
+    if(seq===V.seq)$('#vBody').innerHTML=`<pre>${esc(t)}${r.status===206?'\n\n… preview shows the first 512 KB':''}</pre>`}
+  catch(e){if(seq===V.seq)$('#vBody').innerHTML=msg('📝','Could not load preview')}
+}
+function step(d){const j=V.i+d;if(j>=0&&j<V.list.length){V.i=j;show()}}
+$('#vPrev').onclick=()=>step(-1);$('#vNext').onclick=()=>step(1);$('#vClose').onclick=()=>closeViewer(false);
+$('#vBody').addEventListener('click',e=>{if(e.target.matches('[data-remux]'))remux()});
+$('#vBot').addEventListener('click',e=>{if(e.target.matches('[data-copy]'))copy(absUrl(relOf(V.list[V.i])))});
+addEventListener('keydown',e=>{if(!V.open)return;if(e.key==='ArrowLeft')step(-1);else if(e.key==='ArrowRight')step(1);else if(e.key==='Escape')closeViewer(false)});
+let sx=0,sy=0,multi=false;const stage=$('#vStage');
+stage.addEventListener('touchstart',e=>{multi=e.touches.length>1;sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
+stage.addEventListener('touchend',e=>{const it=V.list[V.i];if(multi||!it||it.k==='video'||it.k==='text')return;
+  const t=e.changedTouches[0],dx=t.clientX-sx,dy=t.clientY-sy;
+  if(Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5)step(dx<0?1:-1);
+  else if(dy>110&&Math.abs(dy)>Math.abs(dx)*1.5)closeViewer(false)},{passive:true});
+function copy(text){
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(()=>toast('Link copied'),()=>toast('Copy failed'));return}
+  const ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.style.cssText='position:fixed;top:0;opacity:0';
+  document.body.appendChild(ta);ta.select();ta.setSelectionRange(0,text.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}
+  ta.remove();toast(ok?'Link copied – paste it in VLC › Network Stream':'Copy failed');
+}
+route();
+</script></body></html>"""
+
+
+# =========================================================================== main
+
+def main(argv=None):
+    default_root = os.path.expanduser("~/storage/shared")
+    if not os.path.isdir(default_root):
+        default_root = os.getcwd()
+
+    ap = argparse.ArgumentParser(prog="phone-share",
+                                 description="Share a folder over Wi-Fi with a fast, mobile-friendly web UI.")
+    ap.add_argument("folder", nargs="?", default=default_root,
+                    help="folder to share (default: internal storage in Termux, else current folder)")
+    ap.add_argument("-p", "--port", type=int, default=8080)
+    ap.add_argument("--pin", help="PIN for the page (default: random 4 digits)")
+    ap.add_argument("--no-pin", action="store_true", help="no PIN (trusted networks only)")
+    ap.add_argument("--read-only", action="store_true", help="disable uploads")
+    ap.add_argument("--hidden", action="store_true", help="show hidden (dot) files")
+    ap.add_argument("--no-wakelock", action="store_true", help="don't hold a Termux wake lock")
+    ap.add_argument("-V", "--version", action="version", version=f"phone-share {__version__}")
+    args = ap.parse_args(argv)
+
+    CFG.root = os.path.abspath(os.path.expanduser(args.folder))
+    if not os.path.isdir(CFG.root):
+        sys.exit(f"Not a folder: {CFG.root}")
+    CFG.pin = None if args.no_pin else (args.pin or f"{secrets.randbelow(10**4):04d}")
+    CFG.token = secrets.token_urlsafe(18)
+    CFG.hidden = args.hidden
+    CFG.read_only = args.read_only
+
+    try:
+        httpd = Server(("0.0.0.0", args.port), Handler)
+    except OSError as e:
+        sys.exit(f"Can't use port {args.port} ({e.strerror}). Try: phone-share --port {args.port + 1}")
+
+    url = f"http://{local_ip()}:{args.port}"
+    print(f"\n  Phone Share {__version__}")
+    print(f"  📂  Sharing   {CFG.root}")
+    print(f"  📱  Open      {url}   (same Wi-Fi or hotspot)")
+    if CFG.pin:
+        print(f"  🔑  PIN       {CFG.pin}")
+    print(f"  ⬆️   Uploads   {'off (read-only)' if CFG.read_only else 'on'}")
+    if not HAVE_PIL:
+        print("  💡  pkg install python-pillow   for fast photo thumbnails")
+    if not (FFMPEG and FFPROBE):
+        print("  💡  pkg install ffmpeg          for video thumbnails and MKV playback in Safari")
+    qr = shutil.which("qrencode")
+    if qr:
+        target = url + (f"/?pin={CFG.pin}" if CFG.pin else "/")
+        print("\n  Scan with your phone camera (logs in automatically):")
+        subprocess.run([qr, "-t", "ANSIUTF8", "-m", "2", target])
+    print("  Ctrl+C to stop.\n")
+
+    if TTY:
+        threading.Thread(target=status_loop, daemon=True).start()
+    wakelock = not args.no_wakelock and shutil.which("termux-wake-lock")
+    if wakelock:
+        subprocess.run(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        if wakelock and shutil.which("termux-wake-unlock"):
+            subprocess.run(["termux-wake-unlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        t = TRANSFERS
+        emit(f"\n  Stopped. Sent {t.files_out} files ({human(t.sent)}), "
+             f"received {t.files_in} files ({human(t.received)}).")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,139 @@
+<p align="center">
+  <img src="docs/icon.png" width="96" alt="Phone Share icon">
+</p>
+
+<h1 align="center">Phone Share</h1>
+
+<p align="center">
+  <b>Move files from your Android phone to your iPhone (or any device) over Wi-Fi — no app needed on the other side.</b><br>
+  One Python file · no dependencies · runs in Termux
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.8%2B-blue" alt="Python 3.8+">
+  <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No dependencies">
+  <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT license">
+</p>
+
+<p align="center"><img src="docs/banner.png" alt="Grid view, photos timeline, photo viewer and video player on an iPhone" width="100%"></p>
+
+---
+
+Switching from Android to iPhone and need your files? Run one command in Termux, open the
+link in Safari, and browse your whole phone: watch videos, look through photos, and download
+exactly what you want — one file, a selection, or whole folders as a ZIP.
+
+## ✨ Features
+
+- **Browse beautifully** – grid with thumbnails, list view, search, sorting, dark & light mode
+- **📅 Photos timeline** – every photo and video in a folder (and its subfolders), grouped by month
+- **▶️ Stream, don't download** – watch videos and listen to music right in Safari, with seeking
+- **🎞 MKV in Safari** – `.mkv`, `.flv`, `.m2ts` … are repackaged to MP4 on the phone, no quality loss *(needs ffmpeg)*
+- **VLC button** – for anything Safari can't play, stream it in VLC without downloading
+- **⬇️ Fast, resumable downloads** – zero-copy sending; interrupted downloads continue where they stopped
+- **🗜 ZIP anything** – pick files and folders, get one ZIP with a real progress bar (files over 4 GB are fine, no temp files)
+- **⬆️ Upload back** – send files from the iPhone to the Android phone (keeps photo dates)
+- **🔑 PIN protected** – random PIN each run, lockout after 5 wrong tries, QR-code login
+- **📱 Home Screen app** – *Share → Add to Home Screen* gives it an icon like a real app
+- **📊 Live stats in Termux** – progress and speed of every transfer
+
+## 🚀 Quick start (Termux)
+
+```bash
+pkg install python
+termux-setup-storage          # allow access to your files (tap "Allow")
+curl -fsSL https://raw.githubusercontent.com/wadaln3ma/phone-share/main/install.sh | bash
+phone-share
+```
+
+You'll see something like:
+
+```
+  Phone Share 1.0.0
+  📂  Sharing   /storage/emulated/0
+  📱  Open      http://192.168.1.23:8080   (same Wi-Fi or hotspot)
+  🔑  PIN       4827
+```
+
+Open the address on the iPhone (same Wi-Fi, **or** connect the iPhone to the Android phone's
+hotspot), enter the PIN, done.
+
+### Optional extras
+
+```bash
+pkg install python-pillow   # fast photo thumbnails
+pkg install ffmpeg          # video thumbnails + MKV playback in Safari
+pkg install libqrencode     # QR code in the terminal — scan it and you're logged in
+```
+
+### Other ways to install
+
+```bash
+pip install phone-share                 # any OS (Windows, macOS, Linux, Termux)
+# or just grab the single file:
+curl -O https://raw.githubusercontent.com/wadaln3ma/phone-share/main/phone_share.py
+python phone_share.py
+```
+
+## 🛠 Usage
+
+```text
+phone-share [folder] [options]
+
+  folder              folder to share (default: internal storage in Termux,
+                      otherwise the current folder)
+  -p, --port PORT     port to use (default 8080)
+  --pin PIN           choose the PIN instead of a random one
+  --no-pin            no PIN — only on a network you trust
+  --read-only         disable uploads
+  --hidden            show hidden (dot) files
+  --no-wakelock       don't keep Termux awake
+  -V, --version
+```
+
+Examples:
+
+```bash
+phone-share ~/storage/dcim            # only the camera folder
+phone-share --pin 2468 --read-only    # fixed PIN, downloads only
+```
+
+## 📲 iPhone tips
+
+- **Where do downloads go?** Files app → *Downloads*. Tap a ZIP there to unzip it.
+  To keep downloads off iCloud: *Settings → Apps → Safari → Downloads → On My iPhone*.
+- **Save to Photos:** open the photo/video in Files → Share → *Save Image / Save Video*.
+- **Unsupported video format?** Install the free [VLC app](https://apps.apple.com/app/vlc-media-player/id650377962) and tap *Open in VLC*.
+- **Make it an app:** in Safari tap Share → *Add to Home Screen*.
+
+## 🔒 Security notes
+
+- Everything stays on your local network; nothing goes to the internet.
+- Traffic is plain HTTP (like most LAN file-sharing tools). Use it on your home Wi-Fi or
+  your own hotspot, not on public Wi-Fi.
+- The PIN changes every run unless you set `--pin`. After 5 wrong attempts a device is
+  locked out for a minute.
+- Shared `.html`/`.js` files are shown as plain text and never executed.
+
+## ❓ Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Page doesn't open | Both devices on the same network? Some routers isolate clients — use the phone's hotspot instead. |
+| `Permission denied` for storage | Run `termux-setup-storage` again and allow access. |
+| Transfer stops when the screen turns off | Phone Share takes a wake lock automatically; also exclude Termux from battery optimisation. |
+| Port already in use | `phone-share --port 8081` |
+| `Android/data` is empty | Android blocks other apps from reading it — nothing a file server can do. |
+
+## 🧪 Development
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The whole app — server, ZIP64 streaming, web UI — lives in [`phone_share.py`](phone_share.py)
+on purpose, so it can be copied to a phone as one file.
+
+## 📄 License
+
+[MIT](LICENSE) © 2026 Abdulrahman Hamad

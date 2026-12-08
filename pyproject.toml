@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phone-share"
+dynamic = ["version"]
+description = "Share your phone's files over Wi-Fi with a beautiful web UI: stream videos, browse photos, download ZIPs, upload back. One file, no dependencies."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Abdulrahman Hamad" }]
+requires-python = ">=3.8"
+keywords = ["termux", "file-sharing", "wifi", "android", "iphone", "http-server", "file-transfer"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Operating System :: Android",
+  "Environment :: Web Environment",
+  "Topic :: Communications :: File Sharing",
+]
+
+[project.optional-dependencies]
+thumbnails = ["Pillow"]
+
+[project.urls]
+Homepage = "https://github.com/wadaln3ma/phone-share"
+Issues = "https://github.com/wadaln3ma/phone-share/issues"
+
+[project.scripts]
+phone-share = "phone_share:main"
+
+[tool.setuptools]
+py-modules = ["phone_share"]
+
+[tool.setuptools.dynamic]
+version = { attr = "phone_share.__version__" }
