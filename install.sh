@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Phone Share installer for Termux (also works on Linux/macOS).
 set -e
-URL="https://raw.githubusercontent.com/wadaln3ma/phone-share/main/phone_share.py"
+URL="https://raw.githubusercontent.com/wadaln3ma/Phone-Share/main/phone_share.py"
 BIN="${PREFIX:-$HOME/.local}/bin"
 
 command -v python >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || {

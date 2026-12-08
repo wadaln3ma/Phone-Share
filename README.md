@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/wadaln3ma/Phone-Share/actions/workflows/tests.yml"><img src="https://github.com/wadaln3ma/Phone-Share/actions/workflows/tests.yml/badge.svg" alt="tests"></a>
   <img src="https://img.shields.io/badge/python-3.8%2B-blue" alt="Python 3.8+">
   <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No dependencies">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT license">
@@ -42,7 +43,7 @@ exactly what you want — one file, a selection, or whole folders as a ZIP.
 ```bash
 pkg install python
 termux-setup-storage          # allow access to your files (tap "Allow")
-curl -fsSL https://raw.githubusercontent.com/wadaln3ma/phone-share/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wadaln3ma/Phone-Share/main/install.sh | bash
 phone-share
 ```
 
@@ -71,7 +72,7 @@ pkg install libqrencode     # QR code in the terminal — scan it and you're log
 ```bash
 pip install phone-share                 # any OS (Windows, macOS, Linux, Termux)
 # or just grab the single file:
-curl -O https://raw.githubusercontent.com/wadaln3ma/phone-share/main/phone_share.py
+curl -O https://raw.githubusercontent.com/wadaln3ma/Phone-Share/main/phone_share.py
 python phone_share.py
 ```
 

@@ -24,8 +24,8 @@ classifiers = [
 thumbnails = ["Pillow"]
 
 [project.urls]
-Homepage = "https://github.com/wadaln3ma/phone-share"
-Issues = "https://github.com/wadaln3ma/phone-share/issues"
+Homepage = "https://github.com/wadaln3ma/Phone-Share"
+Issues = "https://github.com/wadaln3ma/Phone-Share/issues"
 
 [project.scripts]
 phone-share = "phone_share:main"

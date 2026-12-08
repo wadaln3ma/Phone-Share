@@ -18,7 +18,7 @@ Optional extras, auto-detected (Termux):
   pkg install ffmpeg          video thumbnails + MKV playback in Safari
   pkg install libqrencode     QR code in the terminal
 
-  https://github.com/wadaln3ma/phone-share  -  MIT License
+  https://github.com/wadaln3ma/Phone-Share  -  MIT License
 """
 
 import argparse
