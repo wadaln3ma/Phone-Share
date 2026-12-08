@@ -11,9 +11,17 @@
 
 <p align="center">
   <a href="https://github.com/wadaln3ma/Phone-Share/actions/workflows/tests.yml"><img src="https://github.com/wadaln3ma/Phone-Share/actions/workflows/tests.yml/badge.svg" alt="tests"></a>
+  <a href="https://pypi.org/project/phone-share/"><img src="https://img.shields.io/pypi/v/phone-share" alt="PyPI version"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No dependencies">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT license">
+</p>
+
+<p align="center">
+  <a href="#-quick-start-termux">Quick start</a> ·
+  <a href="#-features">Features</a> ·
+  <a href="#-iphone-tips">iPhone tips</a> ·
+  <a href="https://pypi.org/project/phone-share/">PyPI</a>
 </p>
 
 <p align="center"><img src="docs/banner.png" alt="Grid view, photos timeline, photo viewer and video player on an iPhone" width="100%"></p>
@@ -69,12 +77,25 @@ pkg install libqrencode     # QR code in the terminal — scan it and you're log
 
 ### Other ways to install
 
+**With pip** — works on Windows, macOS, Linux and Termux:
+
 ```bash
-pip install phone-share                 # any OS (Windows, macOS, Linux, Termux)
-# or just grab the single file:
+pip install phone-share
+phone-share
+```
+
+Upgrade later with `pip install -U phone-share`.
+
+**Single file** — no install at all:
+
+```bash
 curl -O https://raw.githubusercontent.com/wadaln3ma/Phone-Share/main/phone_share.py
 python phone_share.py
 ```
+
+Or download `phone_share.py` from the [latest release](https://github.com/wadaln3ma/Phone-Share/releases/latest).
+
+> Sharing from a computer works the same way: run `phone-share ~/Pictures` and open the link on your phone.
 
 ## 🛠 Usage
 
@@ -134,6 +155,13 @@ python -m unittest discover -s tests -v
 
 The whole app — server, ZIP64 streaming, web UI — lives in [`phone_share.py`](phone_share.py)
 on purpose, so it can be copied to a phone as one file.
+
+## 🗺 Roadmap & feedback
+
+Ideas, bugs and feature requests are welcome in [Issues](https://github.com/wadaln3ma/Phone-Share/issues).
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
+
+If Phone Share helped you move phones, a ⭐ on the repo helps others find it.
 
 ## 📄 License
 
