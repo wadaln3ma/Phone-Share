@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/wadaln3ma/Phone-Share/actions/workflows/tests.yml"><img src="https://github.com/wadaln3ma/Phone-Share/actions/workflows/tests.yml/badge.svg" alt="tests"></a>
-  <img src="https://img.shields.io/badge/python-3.9%2B-blue" alt="Python 3.9+">
+  <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No dependencies">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT license">
 </p>
