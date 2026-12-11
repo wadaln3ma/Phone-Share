@@ -11,12 +11,14 @@ computer too. Open the address it prints in any browser on the same network
   * play MKV/TS/FLV in Safari: converted on the fly with ffmpeg (no re-encoding)
   * download files (resumable) or any selection as one ZIP with real progress (>4 GB OK)
   * upload from the other device back to the phone
+  * download torrents on the phone from the iPhone, then save them to the iPhone
   * PIN protection, QR-code login, Add-to-Home-Screen app, live transfer speed in terminal
 
 Optional extras, auto-detected (Termux):
   pkg install python-pillow   fast photo thumbnails
   pkg install ffmpeg          video thumbnails + MKV playback in Safari
   pkg install libqrencode     QR code in the terminal
+  pkg install aria2           torrent downloads, controlled from the iPhone
 
   https://github.com/wadaln3ma/Phone-Share  -  MIT License
 """
@@ -39,7 +41,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
 from datetime import datetime
 from email.utils import formatdate
@@ -211,6 +215,16 @@ def rel_of(full):
         return ""
     r = os.path.relpath(full, best[1])
     return best[0] if r == "." else best[0] + "/" + r.replace(os.sep, "/")
+
+
+def share_rel(full):
+    """Browser path for a real path, or None if it isn't reachable through what is shared."""
+    full = os.path.normpath(full)
+    r = rel_of(full)
+    if CFG.shares and not r:
+        return None
+    p = safe_path(r)
+    return r if p and os.path.normpath(p) == full else None
 
 
 def all_shared():
@@ -509,6 +523,254 @@ def remux_status(full):
     return {"state": job.state, "pct": job.pct, "reason": job.reason}, out
 
 
+# =========================================================================== torrents (aria2c, driven over JSON-RPC)
+# The phone does the torrenting; the iPhone just adds links, watches progress and then
+# saves the finished file (or a ZIP of the folder) with a normal Safari download.
+
+ARIA2C = shutil.which("aria2c")
+TORRENT_FILE_LIMIT = 10 * 1024 * 1024
+STATUS_KEYS = ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "uploadSpeed",
+               "connections", "numSeeders", "dir", "files", "bittorrent", "errorMessage",
+               "followedBy", "seeder", "infoHash"]
+
+
+class TorrentError(Exception):
+    pass
+
+
+class Torrents:
+    """Runs aria2c in the background (localhost RPC only, random secret) and talks to it."""
+
+    def __init__(self):
+        self.enabled = False
+        self.dir = ""
+        self.seed = False
+        self.proc = None
+        self.port = 0
+        self.secret = ""
+        self.lock = threading.Lock()
+        self.names = {}            # gid -> name from the magnet's dn= while metadata loads
+        self.seen_done = None      # gids already announced as finished
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def setup(self, folder, seed=False):
+        self.dir, self.seed = folder, seed
+        self.enabled = bool(ARIA2C)
+        if self.enabled:
+            threading.Thread(target=self.watch, daemon=True).start()
+
+    # ---- process
+    def ensure(self):
+        if not self.enabled:
+            raise TorrentError("aria2 is not installed in Termux (pkg install aria2).")
+        with self.lock:
+            if self.proc and self.proc.poll() is None:
+                return
+            os.makedirs(self.dir, exist_ok=True)
+            os.makedirs(CACHE, exist_ok=True)
+            session = os.path.join(CACHE, "aria2.session")
+            if not os.path.exists(session):
+                open(session, "a").close()
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+            s.close()
+            self.secret = secrets.token_hex(16)
+            cmd = [ARIA2C, "--enable-rpc", "--rpc-listen-all=false", f"--rpc-listen-port={self.port}",
+                   f"--rpc-secret={self.secret}", f"--dir={self.dir}",
+                   f"--input-file={session}", f"--save-session={session}", "--save-session-interval=20",
+                   "--continue=true", "--file-allocation=none", "--async-dns=false",
+                   "--max-concurrent-downloads=3", "--max-download-result=200",
+                   "--keep-unfinished-download-result=true", "--follow-torrent=mem",
+                   "--bt-save-metadata=false", "--enable-dht=true", "--enable-peer-exchange=true",
+                   "--bt-enable-lpd=true", "--dht-entry-point=router.bittorrent.com:6881",
+                   f"--dht-file-path={os.path.join(CACHE, 'dht.dat')}",
+                   "--seed-ratio=1.0" if self.seed else "--seed-time=0",
+                   "--summary-interval=0", "--console-log-level=warn", "--quiet=true"]
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            for _ in range(60):
+                time.sleep(0.1)
+                if self.proc.poll() is not None:
+                    raise TorrentError("aria2 failed to start.")
+                try:
+                    self.rpc("getVersion", timeout=1)
+                    return
+                except (OSError, TorrentError):
+                    continue
+            raise TorrentError("aria2 did not respond.")
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.rpc("saveSession", timeout=2)
+            except (OSError, TorrentError):
+                pass
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def rpc(self, method, *params, timeout=8):
+        body = json.dumps({"jsonrpc": "2.0", "id": "ps", "method": "aria2." + method,
+                           "params": ["token:" + self.secret, *params]}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/jsonrpc", body,
+                                     {"Content-Type": "application/json"})
+        try:
+            with self.opener.open(req, timeout=timeout) as r:
+                data = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                data = json.loads(e.read())
+            except ValueError:
+                raise TorrentError(f"aria2 error {e.code}") from None
+        if data.get("error"):
+            raise TorrentError(data["error"].get("message", "aria2 error"))
+        return data.get("result")
+
+    def call(self, method, *params):
+        self.ensure()
+        return self.rpc(method, *params)
+
+    # ---- actions
+    def add_uris(self, text):
+        added = 0
+        for line in (text or "").split():
+            uri = line.strip()
+            if not re.match(r"(?i)^(magnet:\?|https?://)", uri):
+                continue
+            gid = self.call("addUri", [uri])
+            if uri.lower().startswith("magnet:"):
+                dn = urllib.parse.parse_qs(urllib.parse.urlsplit(uri).query).get("dn")
+                if dn:
+                    self.names[gid] = dn[0]
+            added += 1
+        if not added:
+            raise TorrentError("Paste a magnet link (magnet:?…) or a download link (https://…).")
+        return added
+
+    def add_file(self, data):
+        if not data.startswith(b"d"):
+            raise TorrentError("That doesn't look like a .torrent file.")
+        self.call("addTorrent", base64.b64encode(data).decode())
+
+    def act(self, gid, action):
+        if not re.fullmatch(r"[0-9a-fA-F]{1,16}", gid or ""):
+            raise TorrentError("Unknown torrent.")
+        if action == "pause":
+            return self.call("forcePause", gid)
+        if action == "resume":
+            return self.call("unpause", gid)
+        if action not in ("clear", "delete"):
+            raise TorrentError("Unknown action.")
+        st = self.call("tellStatus", gid, STATUS_KEYS)
+        path = self.content_path(st)
+        if st.get("status") in ("active", "waiting", "paused"):
+            self.call("forceRemove", gid)
+        for _ in range(30):                           # wait for aria2 to let go of the files
+            try:
+                self.call("removeDownloadResult", gid)
+                break
+            except TorrentError:
+                time.sleep(0.1)
+        self.names.pop(gid, None)
+        if action == "delete" and path:
+            self.delete_files(path)
+
+    def delete_files(self, path):
+        base = os.path.realpath(self.dir)
+        real = os.path.realpath(path)
+        if real == base or not real.startswith(base + os.sep):
+            return                                     # only ever delete inside the torrent folder
+        for p in (real, real + ".aria2"):
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                elif os.path.lexists(p):
+                    os.remove(p)
+            except OSError as e:
+                emit(f"  ! could not delete {p}: {e}")
+
+    # ---- status
+    @staticmethod
+    def content_path(st):
+        name = ((st.get("bittorrent") or {}).get("info") or {}).get("name")
+        if name:
+            return os.path.join(st.get("dir") or "", name)
+        files = st.get("files") or []
+        p = files[0].get("path") if files else ""
+        return p if p and not p.startswith("[METADATA]") else ""
+
+    def item(self, st):
+        gid = st["gid"]
+        total, done = int(st.get("totalLength") or 0), int(st.get("completedLength") or 0)
+        down, up = int(st.get("downloadSpeed") or 0), int(st.get("uploadSpeed") or 0)
+        status = st.get("status")
+        path = self.content_path(st)
+        meta = not path and bool(st.get("infoHash") or (st.get("bittorrent") is not None))
+        if status == "complete" or (status == "active" and st.get("seeder") == "true"):
+            state = "seeding" if status == "active" else "done"
+        elif status == "error":
+            state = "error"
+        elif status in ("paused", "waiting"):
+            state = status
+        else:
+            state = "meta" if meta else "downloading"
+        name = (os.path.basename(path) if path else "") or self.names.get(gid) or "Getting torrent info…"
+        rel = share_rel(path) if path else None
+        return {"id": gid, "name": name, "state": state, "size": total, "done": done,
+                "down": down, "up": up, "peers": int(st.get("connections") or 0),
+                "seeds": int(st.get("numSeeders") or 0),
+                "eta": int((total - done) / down) if down and total > done else None,
+                "rel": rel, "dir": bool(path and os.path.isdir(path)),
+                "err": st.get("errorMessage") or ""}
+
+    def list(self):
+        self.ensure()
+        raw = (self.rpc("tellActive", STATUS_KEYS) + self.rpc("tellWaiting", 0, 200, STATUS_KEYS)
+               + self.rpc("tellStopped", 0, 200, STATUS_KEYS))
+        out = []
+        for st in raw:
+            if st.get("followedBy"):                   # finished magnet-metadata step: hide it
+                if st.get("status") in ("complete", "removed"):
+                    try:
+                        self.rpc("removeDownloadResult", st["gid"])
+                    except (OSError, TorrentError):
+                        pass
+                for child in st["followedBy"]:
+                    if st["gid"] in self.names:
+                        self.names.setdefault(child, self.names[st["gid"]])
+                continue
+            if st.get("status") == "removed":
+                continue
+            out.append(self.item(st))
+        self.announce(out)
+        return out
+
+    def announce(self, items):
+        done = {i["id"] for i in items if i["state"] in ("done", "seeding")}
+        if self.seen_done is None:                     # don't announce what was already finished
+            self.seen_done = done
+            return
+        for i in items:
+            if i["id"] in done and i["id"] not in self.seen_done:
+                emit(f"{time.strftime('%H:%M:%S')}  🧲  torrent finished: {i['name']}  ({human(i['size'])})")
+        self.seen_done |= done
+
+    def watch(self):
+        while True:
+            time.sleep(5)
+            if self.proc and self.proc.poll() is None:
+                try:
+                    self.list()
+                except (OSError, TorrentError, ValueError):
+                    pass
+
+
+TORRENTS = Torrents()
+
+
 # =========================================================================== streaming ZIP64
 # Uncompressed (STORED) ZIP64 written on the fly. Every size is known up front, so the
 # exact Content-Length is sent and the browser shows real progress. No temp files.
@@ -756,7 +1018,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             page = (APP_HTML.replace("__TOKEN__", CFG.token if CFG.pin else "")
                     .replace("__RO__", "1" if CFG.read_only else "")
-                    .replace("__VER__", __version__))
+                    .replace("__VER__", __version__)
+                    .replace("__TOR__", "1" if TORRENTS.enabled and not CFG.read_only else ""))
             return self.send_bytes(page.encode(), "text/html; charset=utf-8", 200,
                                    {"Cache-Control": "no-store"}, head)
         if path == "/api/list":
@@ -765,6 +1028,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_media(q.get("p", [""])[0])
         if path == "/api/remux":
             return self.api_remux(q.get("p", [""])[0])
+        if path == "/api/torrents":
+            return self.api_torrents()
         if path.startswith("/raw/"):
             return self.serve_raw(safe_path(urllib.parse.unquote(path[5:])), download="dl" in q, head=head)
         if path.startswith("/remuxed/"):
@@ -783,6 +1048,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return self.send_plain(401, "PIN required")
             return self.handle_upload(q)
+        if url.path == "/api/torrents/file":
+            if not self.authed(q):
+                self.close_connection = True
+                return self.send_plain(401, "PIN required")
+            return self.torrent_file()
         try:
             form = self.read_form()
         except ValueError:
@@ -797,7 +1067,54 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_plain(401, "PIN required")
         if url.path == "/zip":
             return self.serve_zip(form.get("p", []), False)
+        if url.path == "/api/torrents/add":
+            return self.torrent_do(lambda: {"added": TORRENTS.add_uris(form.get("uri", [""])[0])})
+        if url.path == "/api/torrents/act":
+            def act():
+                TORRENTS.act(form.get("id", [""])[0], form.get("act", [""])[0])
+            return self.torrent_do(act)
         self.send_plain(404, "Not found")
+
+    # ---- torrents
+    def torrents_off(self):
+        if CFG.read_only:
+            return "Torrents are off in read-only mode."
+        if not TORRENTS.enabled:
+            return "Install aria2 in Termux to download torrents:  pkg install aria2"
+        return ""
+
+    def torrent_do(self, fn):
+        off = self.torrents_off()
+        if off:
+            return self.send_json({"error": off}, 403)
+        try:
+            res = fn() or {}
+        except TorrentError as e:
+            return self.send_json({"error": str(e)}, 400)
+        except (OSError, ValueError) as e:
+            return self.send_json({"error": f"Torrent engine problem: {e}"}, 500)
+        self.send_json({"ok": True, **res})
+
+    def api_torrents(self):
+        off = self.torrents_off()
+        if off:
+            return self.send_json({"enabled": False, "reason": off, "items": []})
+        try:
+            items = TORRENTS.list()
+        except (TorrentError, OSError, ValueError) as e:
+            return self.send_json({"enabled": True, "error": str(e), "items": []})
+        self.send_json({"enabled": True, "items": items, "folder": share_rel(TORRENTS.dir)})
+
+    def torrent_file(self):
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            n = -1
+        if n < 0 or n > TORRENT_FILE_LIMIT:
+            self.close_connection = True
+            return self.send_json({"error": "Not a .torrent file (too large)"}, 413)
+        data = self.rfile.read(n)
+        self.torrent_do(lambda: TORRENTS.add_file(data))
 
     # ---- JSON APIs
     def api_list(self, rel):
@@ -1356,14 +1673,28 @@ padding:10px 16px;border-radius:14px;opacity:0;transition:opacity .2s;pointer-ev
 .vinfo{color:#999;font-size:13px;width:100%;text-align:center}
 .msg{text-align:center;color:#bbb;padding:24px;line-height:1.5;max-width:420px}.msg .big{font-size:72px;margin-bottom:6px}
 .msg .prog{margin:14px auto 0;width:220px}
+#tList{padding:8px 8px calc(40px + env(safe-area-inset-bottom))}
+.tcard{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
+.tname{font-weight:600;word-break:break-word}.tsub{color:var(--mut);font-size:12.5px;margin-top:6px}
+.tcard .prog{margin-top:10px}.tcard.ok .prog div{background:var(--ok)}.tcard.err .prog div{background:var(--bad)}
+.tact{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.tact button{padding:7px 11px;font-size:14px}
+#tUri{flex:1;min-width:0;height:42px;font:inherit;font-size:16px;padding:10px 12px;border-radius:10px;border:0;background:var(--card2);color:var(--txt);outline:none;resize:none}
+#tTitle{flex:1;text-align:center;font-weight:700;font-size:18px}
+.tnote{color:var(--mut);font-size:12.5px;padding:4px 6px;text-align:center}.tnote a{color:var(--acc)}
 </style></head><body>
 <header id="hdr">
-  <div class="row"><div id="crumbs"></div><button id="upBtn" class="icon" aria-label="Upload here">⬆︎</button><button id="selBtn" class="ghost">Select</button></div>
+  <div class="row"><div id="crumbs"></div><button id="torBtn" class="icon" aria-label="Torrents" hidden>🧲</button><button id="upBtn" class="icon" aria-label="Upload here">⬆︎</button><button id="selBtn" class="ghost">Select</button></div>
   <div class="row"><input id="q" type="search" placeholder="Search" autocomplete="off"><button id="viewBtn" class="icon" aria-label="Toggle view">☰</button><button id="menuBtn" class="icon" aria-label="More">⋯</button></div>
 </header>
 <main id="list"></main>
 <footer id="selbar" class="bar" hidden><span id="selInfo"></span><button id="selAll">All</button><button id="zipBtn" class="primary">Download ZIP</button></footer>
 <footer id="up" class="bar" hidden><div class="top"><span id="upTxt"></span><button id="upCancel">Cancel</button></div><div class="prog"><div id="upBar"></div></div><div id="upSub"></div></footer>
+<section id="tor" hidden>
+  <header><div class="row"><button id="tBack" class="ghost">‹ Files</button><div id="tTitle">Torrents</div><button id="tFileBtn" class="icon" aria-label="Add a .torrent file">📄</button></div>
+  <div class="row"><textarea id="tUri" rows="1" placeholder="Paste a magnet link or URL" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea><button id="tAdd" class="primary">Add</button></div></header>
+  <div id="tList"></div>
+</section>
+<input id="tFileIn" type="file" hidden>
 <div id="scrim" hidden></div><div id="menu" hidden></div>
 <div id="viewer" hidden>
   <div class="vtop"><button id="vClose" aria-label="Close">✕</button><div id="vTitle"></div><a id="vDl" class="btn" aria-label="Download">⬇︎</a></div>
@@ -1374,7 +1705,7 @@ padding:10px 16px;border-radius:14px;opacity:0;transition:opacity .2s;pointer-ev
 <input id="fileIn" type="file" multiple hidden>
 <div id="toast"></div>
 <script>
-const TOKEN="__TOKEN__",READONLY=!!"__RO__";
+const TOKEN="__TOKEN__",READONLY=!!"__RO__",TOR=!!"__TOR__";
 const $=s=>document.querySelector(s);
 const store={get(k,d){try{const v=localStorage.getItem(k);return v===null?d:v}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 const S={canUp:!READONLY,path:'',mode:'files',items:[],view:store.get('view','grid'),sort:store.get('sort','name'),q:'',selecting:false,sel:new Set()};
@@ -1390,6 +1721,7 @@ function human(n){const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.l
 const fmtDate=t=>new Date(t*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
 function toast(m,ms){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove('show'),ms||2400)}
 $('#upBtn').hidden=READONLY;
+if(TOR)$('#torBtn').hidden=false;
 
 /* ---------- loading & routing:  #/path   or  #/path?photos ---------- */
 let loadSeq=0;
@@ -1409,7 +1741,10 @@ async function load(path,mode){
 }
 function hashFor(path,mode){return '#/'+enc(path)+(mode==='photos'?'?photos':'')}
 function go(path,mode){const h=hashFor(path,mode||'files');if(location.hash===h)load(path,mode||'files');else location.hash=h}
-function route(){let h=location.hash.replace(/^#\/?/,''),mode='files';
+function route(){
+  if(location.hash.startsWith('#torrents')){const m=location.hash.match(/[?&]add=([^&]*)/);let pre='';
+    if(m)try{pre=decodeURIComponent(m[1])}catch(e){}openTor(pre);return}
+  closeTor();let h=location.hash.replace(/^#\/?/,''),mode='files';
   if(h.endsWith('?photos')){mode='photos';h=h.slice(0,-7)}
   try{h=decodeURIComponent(h)}catch(e){}load(h,mode)}
 addEventListener('hashchange',route);
@@ -1481,6 +1816,7 @@ function openMenu(){
   h+=S.mode==='photos'?'<button data-act="files">📁  Back to folders</button>':'<button data-act="photos">📅  Photos timeline</button>';
   h+='<button data-act="zip">🗜  Download this folder (ZIP)</button>';
   if(S.canUp)h+='<button data-act="upload">⬆︎  Upload files here</button>';
+  h+='<button data-act="torrents">🧲  Torrents</button>';
   h+='<button data-act="refresh">↻  Refresh</button>';
   const m=$('#menu');m.innerHTML=h;m.style.top=($('#hdr').offsetHeight+4)+'px';m.hidden=false;$('#scrim').hidden=false;
 }
@@ -1490,7 +1826,8 @@ $('#menu').addEventListener('click',e=>{const b=e.target.closest('button');if(!b
   if(b.dataset.sort){S.sort=b.dataset.sort;store.set('sort',S.sort);render();return}
   const a=b.dataset.act;
   if(a==='photos')go(S.path,'photos');else if(a==='files')go(S.path,'files');
-  else if(a==='zip')downloadZip([S.path||'.']);else if(a==='upload')$('#fileIn').click();else if(a==='refresh')load(S.path,S.mode)});
+  else if(a==='zip')downloadZip([S.path||'.']);else if(a==='upload')$('#fileIn').click();else if(a==='refresh')load(S.path,S.mode);
+  else if(a==='torrents')location.hash='#torrents'});
 
 /* ---------- interactions ---------- */
 $('#q').addEventListener('input',e=>{S.q=e.target.value;render()});
@@ -1607,6 +1944,65 @@ stage.addEventListener('touchend',e=>{const it=V.list[V.i];if(multi||!it||it.k==
   const t=e.changedTouches[0],dx=t.clientX-sx,dy=t.clientY-sy;
   if(Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5)step(dx<0?1:-1);
   else if(dy>110&&Math.abs(dy)>Math.abs(dx)*1.5)closeViewer(false)},{passive:true});
+/* ---------- torrents: the Android phone downloads, the iPhone saves the result ---------- */
+const T={open:false,timer:null,items:[]};
+$('#torBtn').onclick=()=>{location.hash='#torrents'};
+function openTor(prefill){
+  T.open=true;$('#hdr').hidden=$('#list').hidden=$('#selbar').hidden=true;$('#tor').hidden=false;
+  document.title='Torrents · Phone Share';if(prefill)$('#tUri').value=prefill;scrollTo(0,0);pollTor()}
+function closeTor(){if(!T.open)return;T.open=false;clearTimeout(T.timer);
+  $('#tor').hidden=true;$('#hdr').hidden=$('#list').hidden=false;updateBar()}
+async function pollTor(){
+  clearTimeout(T.timer);if(!T.open)return;let d;
+  try{const r=await fetch('/api/torrents',{cache:'no-store'});if(r.status===401){location.href='/';return}d=await r.json()}
+  catch(e){d={enabled:true,error:'Phone not reachable – is the server running?',items:T.items}}
+  if(!T.open)return;renderTor(d);T.timer=setTimeout(pollTor,document.hidden?6000:1500)}
+document.addEventListener('visibilitychange',()=>{if(T.open&&!document.hidden)pollTor()});
+const fmtEta=s=>s<60?s+'s left':s<3600?Math.round(s/60)+' min left':(s/3600).toFixed(1)+' h left';
+const plural=(n,w)=>n+' '+w+(n===1?'':'s');
+function torCard(t){
+  const pct=t.size?Math.floor(t.done*1000/t.size)/10:0,fin=t.state==='done'||t.state==='seeding';let sub,cls='',b='';
+  if(fin){cls='ok';sub='✓ Done · '+human(t.size)+(t.state==='seeding'?` · seeding ↑ ${human(t.up)}/s`:'')}
+  else if(t.state==='error'){cls='err';sub='⚠️ '+esc(t.err||'Download failed')}
+  else if(t.state==='meta')sub='Getting torrent info… · '+(t.peers?plural(t.peers,'peer'):'looking for peers…');
+  else if(t.state==='paused')sub=`Paused · ${pct}% of ${human(t.size)}`;
+  else if(t.state==='waiting')sub=`Queued · ${pct}% of ${human(t.size)}`;
+  else sub=`${pct}% · ${human(t.done)} of ${human(t.size)} · ↓ ${human(t.down)}/s · `+(t.peers?plural(t.peers,'peer'):'looking for peers…')+(t.eta!=null?' · '+fmtEta(t.eta):'');
+  if(fin&&t.rel)b+='<button class="primary" data-t="save">⬇︎ Save to iPhone</button><button data-t="open">Open</button>';
+  if(!fin&&t.state!=='error')b+=t.state==='paused'?'<button data-t="resume">▶ Resume</button>':'<button data-t="pause">⏸ Pause</button>';
+  if(fin)b+='<button class="ghost" data-t="clear">Clear</button>';
+  b+=`<button data-t="delete" style="color:var(--bad)">${fin?'🗑 Delete':'✕ Cancel'}</button>`;
+  return `<div class="tcard ${cls}" data-id="${esc(t.id)}"><div class="tname">${t.dir?'📁 ':''}${esc(t.name)}</div><div class="prog"><div style="width:${fin?100:pct}%"></div></div><div class="tsub">${sub}</div><div class="tact">${b}</div></div>`}
+function renderTor(d){
+  T.items=d.items||[];$('#tAdd').disabled=$('#tFileBtn').disabled=!d.enabled;let h='';
+  if(!d.enabled)h=`<div class="empty"><div>🧲</div>${esc(d.reason||'Torrents are off')}</div>`;
+  else{
+    if(d.error)h+=`<div class="tnote" style="color:var(--bad)">${esc(d.error)}</div>`;
+    if(!T.items.length&&!d.error)h+='<div class="empty"><div>🧲</div>No torrents yet.<br><br><small>Paste a magnet link above, or tap 📄 to add a .torrent file.<br>The Android phone downloads it, then tap <b>Save to iPhone</b>.</small></div>';
+    for(const t of T.items)h+=torCard(t);
+    if(d.folder)h+=`<div class="tnote">Downloads are kept on the Android phone in <a href="${hashFor(d.folder,'files')}">${esc(d.folder)}</a></div>`}
+  $('#tList').innerHTML=h}
+async function torPost(url,data){
+  try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)});
+    const j=await r.json().catch(()=>({error:'Error '+r.status}));if(j.error){toast(j.error,4500);return null}return j}
+  catch(e){toast('Phone not reachable');return null}}
+$('#tAdd').onclick=async()=>{const v=$('#tUri').value.trim();if(!v){$('#tUri').focus();return}
+  $('#tAdd').disabled=true;const j=await torPost('/api/torrents/add',{uri:v});$('#tAdd').disabled=false;
+  if(j){$('#tUri').value='';$('#tUri').blur();toast(j.added>1?`✓ ${j.added} added`:'✓ Added – the phone is downloading it',3000);pollTor()}};
+$('#tFileBtn').onclick=()=>$('#tFileIn').click();
+$('#tFileIn').addEventListener('change',async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
+  try{const r=await fetch('/api/torrents/file',{method:'POST',body:f});const j=await r.json().catch(()=>({error:'Error '+r.status}));
+    toast(j.error||'✓ Added – the phone is downloading it',3500)}catch(err){toast('Phone not reachable')}pollTor()});
+$('#tBack').onclick=()=>go(S.path||'','files');
+$('#tList').addEventListener('click',async e=>{const b=e.target.closest('[data-t]');if(!b)return;
+  const id=b.closest('.tcard').dataset.id,t=T.items.find(x=>x.id===id),a=b.dataset.t;if(!t)return;
+  if(a==='save'){if(t.dir)downloadZip([t.rel]);else{location.href=rawUrl(t.rel,1);toast('Confirm the download in Safari')}return}
+  if(a==='open'){go(t.dir?t.rel:t.rel.split('/').slice(0,-1).join('/'));return}
+  if(a==='delete'&&!confirm(t.state==='done'||t.state==='seeding'
+      ?`Delete “${t.name}” from the Android phone?\n\nSave it to your iPhone first if you want to keep it.`
+      :`Cancel “${t.name}” and delete what was downloaded so far?`))return;
+  b.disabled=true;if(await torPost('/api/torrents/act',{id,act:a})&&a==='delete')toast('Deleted');pollTor()});
+
 function copy(text){
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(()=>toast('Link copied'),()=>toast('Copy failed'));return}
   const ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.style.cssText='position:fixed;top:0;opacity:0';
@@ -1644,6 +2040,9 @@ def main(argv=None):
     ap.add_argument("--read-only", action="store_true", help="disable uploads")
     ap.add_argument("--hidden", action="store_true", help="show hidden (dot) files")
     ap.add_argument("--no-wakelock", action="store_true", help="don't hold a Termux wake lock")
+    ap.add_argument("--torrent-dir", help="where torrents are saved (default: Download/Torrents in the shared folder)")
+    ap.add_argument("--seed", action="store_true", help="keep seeding finished torrents up to ratio 1.0")
+    ap.add_argument("--no-torrents", action="store_true", help="turn off the torrent downloader")
     ap.add_argument("-V", "--version", action="version", version=f"phone-share {__version__}")
     args = ap.parse_args(argv)
 
@@ -1667,6 +2066,20 @@ def main(argv=None):
     CFG.token = secrets.token_urlsafe(18)
     CFG.hidden = args.hidden
     CFG.read_only = args.read_only
+    if args.torrent_dir:
+        tdir = os.path.abspath(os.path.expanduser(args.torrent_dir))
+    else:
+        base = CFG.root or default_root
+        tdir = os.path.join(base, "Download", "Torrents") if os.path.isdir(os.path.join(base, "Download")) \
+            else os.path.join(base, "Torrents")
+    if not (args.no_torrents or args.read_only):
+        TORRENTS.setup(tdir, seed=args.seed)
+        if TORRENTS.enabled and CFG.shares and share_rel(tdir) is None:
+            os.makedirs(tdir, exist_ok=True)               # sharing chosen items: add the torrent folder
+            name, n = "Torrents", 2
+            while name in CFG.shares:
+                name, n = f"Torrents ({n})", n + 1
+            CFG.shares[name] = tdir
 
     try:
         httpd = Server(("0.0.0.0", args.port), Handler)
@@ -1687,10 +2100,16 @@ def main(argv=None):
     if CFG.pin:
         print(f"  🔑  PIN       {CFG.pin}")
     print(f"  ⬆️   Uploads   {'off (read-only)' if CFG.read_only else 'on'}")
+    if TORRENTS.enabled:
+        print(f"  🧲  Torrents  on, saving to {tdir}")
+        if share_rel(tdir) is None:
+            print("      ⚠️  that folder is outside the shared folder, so it can't be saved to the iPhone")
     if not HAVE_PIL:
         print("  💡  pkg install python-pillow   for fast photo thumbnails")
     if not (FFMPEG and FFPROBE):
         print("  💡  pkg install ffmpeg          for video thumbnails and MKV playback in Safari")
+    if not (TORRENTS.enabled or args.no_torrents or args.read_only):
+        print("  💡  pkg install aria2           to download torrents from the iPhone")
     qr = shutil.which("qrencode")
     if qr:
         target = url + (f"/?pin={CFG.pin}" if CFG.pin else "/")
@@ -1709,6 +2128,7 @@ def main(argv=None):
         pass
     finally:
         httpd.server_close()
+        TORRENTS.stop()
         if wakelock and shutil.which("termux-wake-unlock"):
             subprocess.run(["termux-wake-unlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t = TRANSFERS

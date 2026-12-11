@@ -43,6 +43,7 @@ exactly what you want — one file, a selection, or whole folders as a ZIP.
 - **🗜 ZIP anything** – pick files and folders, get one ZIP with a real progress bar (files over 4 GB are fine, no temp files)
 - **⬆️ Upload back** – send files from the iPhone to the Android phone (keeps photo dates)
 - **🎯 Share only what you choose** – specific folders and files, everything else stays invisible; hide patterns like `*.apk`
+- **🧲 Torrents from the iPhone** – paste a magnet link, the Android phone downloads it, then tap *Save to iPhone* *(needs aria2)*
 - **🔑 PIN protected** – random PIN each run, lockout after 5 wrong tries, QR-code login
 - **📱 Home Screen app** – *Share → Add to Home Screen* gives it an icon like a real app
 - **📊 Live stats in Termux** – progress and speed of every transfer
@@ -59,7 +60,7 @@ phone-share
 You'll see something like:
 
 ```
-  Phone Share 1.0.0
+  Phone Share 1.1.0
   📂  Sharing   /storage/emulated/0
   📱  Open      http://192.168.1.23:8080   (same Wi-Fi or hotspot)
   🔑  PIN       4827
@@ -74,6 +75,7 @@ hotspot), enter the PIN, done.
 pkg install python-pillow   # fast photo thumbnails
 pkg install ffmpeg          # video thumbnails + MKV playback in Safari
 pkg install libqrencode     # QR code in the terminal — scan it and you're logged in
+pkg install aria2           # torrent downloader (🧲 button in the web app)
 ```
 
 ### Other ways to install
@@ -113,6 +115,9 @@ phone-share [path ...] [options]
   --read-only         disable uploads
   --hidden            show hidden (dot) files
   --no-wakelock       don't keep Termux awake
+  --torrent-dir DIR   where torrents are saved (default: Download/Torrents)
+  --seed              keep seeding finished torrents up to ratio 1.0
+  --no-torrents       turn off the torrent downloader
   -V, --version
 ```
 
@@ -141,9 +146,27 @@ ZIPs, the Photos timeline and direct links).
 - **Unsupported video format?** Install the free [VLC app](https://apps.apple.com/app/vlc-media-player/id650377962) and tap *Open in VLC*.
 - **Make it an app:** in Safari tap Share → *Add to Home Screen*.
 
+## 🧲 Torrents
+
+iOS doesn't allow torrent apps, so Phone Share lets the Android phone do the torrenting
+while the iPhone is the remote:
+
+1. `pkg install aria2`, then start `phone-share` as usual.
+2. On the iPhone, tap **🧲**, paste a magnet link (or a `https://` download link), tap **Add**.
+   The 📄 button adds a `.torrent` file from the Files app.
+3. Watch progress live. You can lock the iPhone — the Android phone keeps going.
+4. When it's done, tap **Save to iPhone**: single files download as they are, folders as one ZIP.
+   They land in Files → *Downloads* on the iPhone.
+5. Tap **Delete** to free the space on the Android phone (or **Clear** to keep it there).
+
+Unfinished torrents resume after a restart. By default seeding stops as soon as a download
+finishes, to save battery and data; use `--seed` to give back up to ratio 1.0.
+Only download what you have the right to.
+
 ## 🔒 Security notes
 
-- Everything stays on your local network; nothing goes to the internet.
+- Everything stays on your local network; nothing goes to the internet (except torrents
+  you add, which the Android phone downloads itself).
 - Traffic is plain HTTP (like most LAN file-sharing tools). Use it on your home Wi-Fi or
   your own hotspot, not on public Wi-Fi.
 - The PIN changes every run unless you set `--pin`. After 5 wrong attempts a device is
@@ -158,6 +181,7 @@ ZIPs, the Photos timeline and direct links).
 | `Permission denied` for storage | Run `termux-setup-storage` again and allow access. |
 | Transfer stops when the screen turns off | Phone Share takes a wake lock automatically; also exclude Termux from battery optimisation. |
 | Port already in use | `phone-share --port 8081` |
+| Torrent stuck on "looking for peers" | The torrent may have no seeders. Magnets without trackers rely on DHT, which can take a minute to warm up on first run. |
 | `Android/data` is empty | Android blocks other apps from reading it — nothing a file server can do. |
 
 ## 🧪 Development

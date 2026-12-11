@@ -1,6 +1,12 @@
 # Changelog
 
 ## 1.1.0 — 2026-12-09
+- 🧲 Torrent downloader: add magnet links, download links or `.torrent` files from the iPhone;
+  the Android phone downloads them with aria2 (`pkg install aria2`), then *Save to iPhone*
+  downloads the file, or a ZIP of the folder
+- Pause, resume, cancel, clear and delete torrents from the web app; unfinished torrents resume after a restart
+- New options: `--torrent-dir`, `--seed`, `--no-torrents`
+- Terminal shows when a torrent finishes
 - Share only chosen items: `phone-share <folder> <file> ...` shows just those; everything else is unreachable
 - `--exclude PATTERN` hides matching files and folders everywhere (e.g. `'*.apk'`)
 - Photos timeline now includes `Android/media` (WhatsApp and other app media)

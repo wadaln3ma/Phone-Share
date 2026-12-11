@@ -33,5 +33,5 @@ fi
 
 echo
 echo "✅ Installed. Run:  phone-share"
-echo "   Optional extras: pkg install python-pillow ffmpeg libqrencode"
+echo "   Optional extras: pkg install python-pillow ffmpeg libqrencode aria2"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "   (add $BIN to your PATH)";; esac
