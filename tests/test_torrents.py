@@ -169,6 +169,55 @@ class TorrentTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.tdir))
 
 
+class CliTest(unittest.TestCase):
+    def test_torrent_folder_added_when_sharing_chosen_items(self):
+        import unittest.mock as m
+        tmp = tempfile.mkdtemp()
+        saved = {k: getattr(ps.CFG, k) for k in ("root", "shares", "exclude", "pin", "token", "hidden", "read_only")}
+        old = ps.ARIA2C, ps.TORRENTS
+        try:
+            ps.ARIA2C, ps.TORRENTS = FAKE, ps.Torrents()
+            a, b, tdir = (os.path.join(tmp, n) for n in ("a", "b", "tor"))
+            os.makedirs(a)
+            os.makedirs(b)
+            with m.patch.object(ps, "Server", side_effect=OSError(98, "busy")):
+                with self.assertRaises(SystemExit):
+                    ps.main([a, b, "--torrent-dir", tdir, "--no-wakelock"])
+            self.assertEqual(ps.CFG.shares, {"a": a, "b": b, "Torrents": tdir})
+        finally:
+            ps.ARIA2C, ps.TORRENTS = old
+            for k, v in saved.items():
+                setattr(ps.CFG, k, v)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(shutil.which("aria2c"), "real aria2c not installed")
+class RealAria2Test(unittest.TestCase):
+    """Checks our aria2c options and RPC calls against the real program (runs on CI)."""
+
+    def test_start_add_pause_delete(self):
+        tmp = tempfile.mkdtemp()
+        old_cache, old_bin, old_root = ps.CACHE, ps.ARIA2C, ps.CFG.root
+        ps.CACHE, ps.ARIA2C, ps.CFG.root = os.path.join(tmp, "cache"), shutil.which("aria2c"), tmp
+        t = ps.Torrents()
+        try:
+            t.setup(os.path.join(tmp, "Torrents"))
+            self.assertEqual(t.list(), [])                    # starts aria2 with our options
+            t.add_uris("magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Test%20Name")
+            items = t.list()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["name"], "Test Name")
+            self.assertIn(items[0]["state"], ("meta", "downloading", "waiting"))
+            t.act(items[0]["id"], "pause")
+            self.assertEqual(t.list()[0]["state"], "paused")
+            t.act(items[0]["id"], "delete")
+            self.assertEqual(t.list(), [])
+        finally:
+            t.stop()
+            ps.CACHE, ps.ARIA2C, ps.CFG.root = old_cache, old_bin, old_root
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TorrentsOffTest(unittest.TestCase):
     def test_disabled_without_aria2(self):
         t = ps.Torrents()

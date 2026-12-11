@@ -305,7 +305,7 @@ class SelectedItemsTest(unittest.TestCase):
             import unittest.mock as m
             with m.patch.object(ps, "Server", side_effect=OSError(98, "busy")):
                 with self.assertRaises(SystemExit):
-                    ps.main([a, b, "--no-wakelock"])
+                    ps.main([a, b, "--no-wakelock", "--no-torrents"])
             self.assertEqual(list(ps.CFG.shares), ["CV.pdf", "CV.pdf (2)"])
         finally:
             for k, v in saved.items():
