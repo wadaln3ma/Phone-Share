@@ -42,6 +42,7 @@ exactly what you want — one file, a selection, or whole folders as a ZIP.
 - **⬇️ Fast, resumable downloads** – zero-copy sending; interrupted downloads continue where they stopped
 - **🗜 ZIP anything** – pick files and folders, get one ZIP with a real progress bar (files over 4 GB are fine, no temp files)
 - **⬆️ Upload back** – send files from the iPhone to the Android phone (keeps photo dates)
+- **🎯 Share only what you choose** – specific folders and files, everything else stays invisible; hide patterns like `*.apk`
 - **🔑 PIN protected** – random PIN each run, lockout after 5 wrong tries, QR-code login
 - **📱 Home Screen app** – *Share → Add to Home Screen* gives it an icon like a real app
 - **📊 Live stats in Termux** – progress and speed of every transfer
@@ -100,10 +101,12 @@ Or download `phone_share.py` from the [latest release](https://github.com/wadaln
 ## 🛠 Usage
 
 ```text
-phone-share [folder] [options]
+phone-share [path ...] [options]
 
-  folder              folder to share (default: internal storage in Termux,
-                      otherwise the current folder)
+  path                folders and/or files to share. One folder = share it;
+                      several items = only those are visible.
+                      Default: internal storage in Termux, else the current folder.
+  -x, --exclude PAT   hide names matching PAT, e.g. '*.apk' or Android (repeatable)
   -p, --port PORT     port to use (default 8080)
   --pin PIN           choose the PIN instead of a random one
   --no-pin            no PIN — only on a network you trust
@@ -116,9 +119,19 @@ phone-share [folder] [options]
 Examples:
 
 ```bash
-phone-share ~/storage/dcim            # only the camera folder
-phone-share --pin 2468 --read-only    # fixed PIN, downloads only
+phone-share ~/storage/dcim                          # only the camera folder
+phone-share ~/storage/dcim ~/storage/downloads/CV.pdf ~/storage/shared/Documents
+                                                    # only these three items
+phone-share --exclude '*.apk' --exclude Android     # everything except these
+phone-share --pin 2468 --read-only                  # fixed PIN, downloads only
 ```
+
+### Sharing only certain files or folders
+
+Give the items you want after `phone-share`. The other device sees just those at the top
+level; nothing outside them can be opened, even by typing an address by hand. Uploads go
+into the shared folders you open. `--exclude` hides matching names everywhere (listings,
+ZIPs, the Photos timeline and direct links).
 
 ## 📲 iPhone tips
 

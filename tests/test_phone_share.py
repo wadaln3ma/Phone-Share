@@ -37,6 +37,7 @@ class ServerTest(unittest.TestCase):
         cls.write(".secret", b"hidden")
 
         ps.CFG.root, ps.CFG.pin, ps.CFG.token = cls.root, PIN, "tok123"
+        ps.CFG.shares, ps.CFG.exclude = {}, []
         ps.CFG.hidden = ps.CFG.read_only = False
         ps.THUMB_DIR = os.path.join(cls.tmp, "thumbs")
         ps.REMUX_DIR = os.path.join(cls.tmp, "remux")
@@ -215,6 +216,100 @@ class ServerTest(unittest.TestCase):
         r, body = self.req("GET", "/remuxed/Movies/clip.mkv", headers={"Range": "bytes=0-1"})
         self.assertEqual(r.status, 206)
         self.assertEqual(r.getheader("Content-Type"), "video/mp4")
+
+
+class SelectedItemsTest(unittest.TestCase):
+    """phone-share <folder> <file> ...: only the chosen items are reachable."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        storage = os.path.join(cls.tmp, "storage")
+        for d in ("DCIM/Camera", "Private", "Download"):
+            os.makedirs(os.path.join(storage, d))
+        for rel, data in {"DCIM/Camera/IMG_20250101_100000.jpg": b"\xff\xd8a",
+                          "DCIM/Camera/app.apk": b"apk",
+                          "Private/secret.txt": b"no",
+                          "Download/CV.pdf": b"%PDF-cv",
+                          "Download/other.pdf": b"%PDF-x"}.items():
+            with open(os.path.join(storage, rel), "wb") as f:
+                f.write(data)
+        cls.storage = storage
+        ps.CFG.root, ps.CFG.pin, ps.CFG.token = "", None, "t"
+        ps.CFG.hidden = ps.CFG.read_only = False
+        ps.CFG.exclude = ["*.apk"]
+        ps.CFG.shares = {"DCIM": os.path.join(storage, "DCIM"), "CV.pdf": os.path.join(storage, "Download", "CV.pdf")}
+        ps.THUMB_DIR = os.path.join(cls.tmp, "thumbs")
+        cls.httpd = ps.Server(("127.0.0.1", 0), ps.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        ps.CFG.shares, ps.CFG.exclude = {}, []
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def get(self, path, method="GET", body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r, data
+
+    def test_top_level_lists_only_chosen_items(self):
+        _, body = self.get("/api/list?p=")
+        d = json.loads(body)
+        self.assertEqual(sorted(i["n"] for i in d["items"]), ["CV.pdf", "DCIM"])
+        self.assertEqual(d["up"], 0)
+
+    def test_chosen_items_work(self):
+        r, body = self.get("/raw/CV.pdf")
+        self.assertEqual(body, b"%PDF-cv")
+        r, body = self.get("/api/list?p=DCIM/Camera")
+        self.assertEqual([i["n"] for i in json.loads(body)["items"]], ["IMG_20250101_100000.jpg"])
+
+    def test_everything_else_is_unreachable(self):
+        for p in ("/raw/Private/secret.txt", "/raw/Download/other.pdf", "/raw/DCIM/../Private/secret.txt",
+                  "/raw/CV.pdf/x", "/raw/DCIM/Camera/app.apk", "/api/list?p=Private", "/api/list?p=..",
+                  "/thumb/DCIM/Camera/app.apk"):
+            r, _ = self.get(p)
+            self.assertEqual(r.status, 404, p)
+
+    def test_zip_everything_contains_only_chosen_items(self):
+        _, body = self.get("/zip?p=.")
+        names = sorted(n for n in zipfile.ZipFile(io.BytesIO(body)).namelist() if n != "DCIM/new.txt")
+        self.assertEqual(names, ["CV.pdf", "DCIM/Camera/IMG_20250101_100000.jpg"])
+
+    def test_media_timeline_across_items(self):
+        _, body = self.get("/api/media?p=")
+        self.assertEqual([i["r"] for i in json.loads(body)["items"]], ["DCIM/Camera/IMG_20250101_100000.jpg"])
+
+    def test_upload_into_chosen_folder_only(self):
+        h = {"X-Filename": "new.txt"}
+        r, _ = self.get("/upload?dir=", "POST", b"x", h)
+        self.assertEqual(r.status, 400)
+        r, _ = self.get("/upload?dir=DCIM", "POST", b"x", h)
+        self.assertEqual(r.status, 200)
+        self.assertTrue(os.path.exists(os.path.join(self.storage, "DCIM", "new.txt")))
+
+    def test_cli_builds_shares(self):
+        a = os.path.join(self.storage, "Download", "CV.pdf")
+        b = os.path.join(self.tmp, "other", "CV.pdf")
+        os.makedirs(os.path.dirname(b))
+        open(b, "w").close()
+        saved = {k: getattr(ps.CFG, k) for k in ("root", "shares", "exclude", "pin", "token", "hidden", "read_only")}
+        try:
+            import unittest.mock as m
+            with m.patch.object(ps, "Server", side_effect=OSError(98, "busy")):
+                with self.assertRaises(SystemExit):
+                    ps.main([a, b, "--no-wakelock"])
+            self.assertEqual(list(ps.CFG.shares), ["CV.pdf", "CV.pdf (2)"])
+        finally:
+            for k, v in saved.items():
+                setattr(ps.CFG, k, v)
 
 
 if __name__ == "__main__":

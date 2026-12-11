@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 — 2026-12-09
+- Share only chosen items: `phone-share <folder> <file> ...` shows just those; everything else is unreachable
+- `--exclude PATTERN` hides matching files and folders everywhere (e.g. `'*.apk'`)
+- Photos timeline now includes `Android/media` (WhatsApp and other app media)
+- Upload button hides where uploading isn't possible
+
 ## 1.0.0 — 2026-12-08
 First public release.
 - Grid/list browser with thumbnails, search and sorting

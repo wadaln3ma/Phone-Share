@@ -23,10 +23,12 @@ Optional extras, auto-detected (Termux):
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import json
 import mimetypes
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -44,7 +46,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -64,7 +66,9 @@ MEDIA_SCAN_LIMIT = 50000
 
 
 class CFG:
-    root = ""
+    root = ""         # single shared folder ...
+    shares = {}       # ... or several chosen folders/files: {name shown in the browser: path}
+    exclude = []      # name patterns hidden everywhere (--exclude)
     pin = None
     token = ""
     hidden = False
@@ -165,20 +169,53 @@ def human(n):
         n /= 1024
 
 
-def safe_path(rel):
-    """Map a URL path to a path inside the shared root (no ../ escapes)."""
-    rel = (rel or "").replace("\\", "/").strip("/")
-    if rel in ("", "."):
-        return CFG.root
-    full = os.path.normpath(os.path.join(CFG.root, rel))
-    if full == CFG.root or full.startswith(CFG.root + os.sep):
-        return full
-    return None
+VROOT = "\x00virtual-root"   # the top level when several items are shared
+
+
+def is_hidden(name):
+    """Dot files (unless --hidden) and anything matching an --exclude pattern."""
+    if not CFG.hidden and name.startswith("."):
+        return True
+    low = name.lower()
+    return any(fnmatch.fnmatchcase(low, pat.lower()) for pat in CFG.exclude)
+
+
+def safe_path(rel, allow_root=False):
+    """Map a URL path to a real path inside what is shared. None = not allowed.
+
+    With several shared items the top level is virtual: VROOT is returned for it
+    (only when allow_root=True), and the first path part picks the shared item."""
+    parts = [p for p in (rel or "").replace("\\", "/").split("/") if p not in ("", ".")]
+    if any(p == ".." or is_hidden(p) for p in parts):
+        return None
+    if not CFG.shares:
+        return os.path.join(CFG.root, *parts) if parts else CFG.root
+    if not parts:
+        return VROOT if allow_root else None
+    base = CFG.shares.get(parts[0])
+    if base is None or (len(parts) > 1 and not os.path.isdir(base)):
+        return None
+    return os.path.join(base, *parts[1:])
 
 
 def rel_of(full):
-    r = os.path.relpath(full, CFG.root)
-    return "" if r == "." else r.replace(os.sep, "/")
+    """Inverse of safe_path: real path -> path as shown in the browser."""
+    if not CFG.shares:
+        r = os.path.relpath(full, CFG.root)
+        return "" if r == "." else r.replace(os.sep, "/")
+    best = None
+    for name, base in CFG.shares.items():
+        if (full == base or full.startswith(base.rstrip(os.sep) + os.sep)) and (best is None or len(base) > len(best[1])):
+            best = (name, base)
+    if best is None:
+        return ""
+    r = os.path.relpath(full, best[1])
+    return best[0] if r == "." else best[0] + "/" + r.replace(os.sep, "/")
+
+
+def all_shared():
+    """Top-level real paths being shared."""
+    return list(CFG.shares.values()) if CFG.shares else [CFG.root]
 
 
 def disposition(kind, name):
@@ -542,53 +579,55 @@ class ZipStream:
         write(bytes(cd))
 
 
+def walk_files(top):
+    """Yield readable files under a folder (or the file itself), skipping hidden/excluded names."""
+    if os.path.isfile(top):
+        yield top
+        return
+    for dirpath, dirnames, filenames in os.walk(top):
+        dirnames[:] = sorted(d for d in dirnames if not is_hidden(d))
+        for fn in sorted(filenames):
+            if not is_hidden(fn):
+                yield os.path.join(dirpath, fn)
+
+
 def collect_entries(targets):
     """Expand selected files/folders into (full, arcname, size, mtime, mode)."""
-    if len(targets) == 1:
-        base = os.path.dirname(targets[0]) if targets[0] != CFG.root else CFG.root
+    rels = [rel_of(t) for t in targets]
+    if len(rels) == 1:
+        parent = posixpath.dirname(rels[0])
     else:
-        base = os.path.commonpath(targets)
-    out, seen = [], set()
-
-    def add(fp):
         try:
-            st = os.stat(fp)
-        except OSError:
-            return
-        if not stat.S_ISREG(st.st_mode) or not os.access(fp, os.R_OK):
-            return
-        arc = os.path.relpath(fp, base).replace(os.sep, "/")
-        if arc not in seen:
-            seen.add(arc)
-            out.append((fp, arc, st.st_size, st.st_mtime, st.st_mode))
-
+            parent = posixpath.commonpath(rels) if all(rels) else ""
+        except ValueError:
+            parent = ""
+    out, seen = [], set()
     for t in targets:
-        if os.path.isdir(t):
-            for dirpath, dirnames, filenames in os.walk(t):
-                if not CFG.hidden:
-                    dirnames[:] = [x for x in dirnames if not x.startswith(".")]
-                dirnames.sort()
-                for fn in sorted(filenames):
-                    if CFG.hidden or not fn.startswith("."):
-                        add(os.path.join(dirpath, fn))
-        else:
-            add(t)
+        for fp in walk_files(t):
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or not os.access(fp, os.R_OK):
+                continue
+            arc = rel_of(fp)
+            if parent:
+                arc = posixpath.relpath(arc, parent)
+            if arc not in seen:
+                seen.add(arc)
+                out.append((fp, arc, st.st_size, st.st_mtime, st.st_mode))
     return out
 
 
-def scan_media(folder, limit=MEDIA_SCAN_LIMIT, time_budget=15.0):
-    """All photos/videos under a folder (recursive), newest first."""
+def scan_media(folders, limit=MEDIA_SCAN_LIMIT, time_budget=15.0):
+    """All photos/videos under the given folders (recursive), newest first."""
     items, t0, truncated = [], time.time(), False
-    for dirpath, dirnames, filenames in os.walk(folder):
-        dirnames[:] = sorted(d for d in dirnames
-                             if (CFG.hidden or not d.startswith(".")) and not (dirpath == CFG.root and d == "Android"))
-        for fn in filenames:
-            if not CFG.hidden and fn.startswith("."):
-                continue
+    for top in folders:
+        for fp in walk_files(top):
+            fn = os.path.basename(fp)
             k, ext = kind_of(fn)
             if k not in ("image", "video"):
                 continue
-            fp = os.path.join(dirpath, fn)
             try:
                 st = os.stat(fp)
             except OSError:
@@ -597,11 +636,22 @@ def scan_media(folder, limit=MEDIA_SCAN_LIMIT, time_budget=15.0):
                           "m": taken_time(fn, st.st_mtime), "k": k,
                           "w": int(web_ok(k, ext)), "t": int(has_thumb(k, ext)),
                           "x": int(bool(FFMPEG and FFPROBE and ext in REMUXABLE))})
-        if len(items) >= limit or time.time() - t0 > time_budget:
-            truncated = True
+            if len(items) >= limit or time.time() - t0 > time_budget:
+                truncated = True
+                break
+        if truncated:
             break
     items.sort(key=lambda i: i["m"], reverse=True)
     return items[:limit], truncated
+
+
+def entry_json(name, st, is_dir):
+    if is_dir:
+        return {"n": name, "d": 1, "s": 0, "m": int(st.st_mtime)}
+    k, ext = kind_of(name)
+    return {"n": name, "d": 0, "s": st.st_size, "m": int(st.st_mtime), "k": k,
+            "w": int(web_ok(k, ext)), "t": int(has_thumb(k, ext)),
+            "x": int(bool(FFMPEG and FFPROBE and ext in REMUXABLE))}
 
 
 # =========================================================================== HTTP handler
@@ -751,37 +801,41 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- JSON APIs
     def api_list(self, rel):
-        full = safe_path(rel)
+        full = safe_path(rel, allow_root=True)
+        items = []
+        if full == VROOT:                                 # several shared items: list them
+            for name, path in CFG.shares.items():
+                try:
+                    items.append(entry_json(name, os.stat(path), os.path.isdir(path)))
+                except OSError:
+                    continue
+            return self.send_json({"path": "", "items": items, "up": 0})
         if not full or not os.path.isdir(full):
             return self.send_json({"error": "not found"}, 404)
-        items = []
         try:
             with os.scandir(full) as it:
                 for e in it:
-                    if not CFG.hidden and e.name.startswith("."):
+                    if is_hidden(e.name):
                         continue
                     try:
-                        is_dir = e.is_dir()
-                        st = e.stat()
+                        items.append(entry_json(e.name, e.stat(), e.is_dir()))
                     except OSError:
                         continue
-                    if is_dir:
-                        items.append({"n": e.name, "d": 1, "s": 0, "m": int(st.st_mtime)})
-                    else:
-                        k, ext = kind_of(e.name)
-                        items.append({"n": e.name, "d": 0, "s": st.st_size, "m": int(st.st_mtime),
-                                      "k": k, "w": int(web_ok(k, ext)), "t": int(has_thumb(k, ext)),
-                                      "x": int(bool(FFMPEG and FFPROBE and ext in REMUXABLE))})
         except PermissionError:
             return self.send_json({"error": "permission denied"}, 403)
-        self.send_json({"path": rel_of(full), "items": items})
+        self.send_json({"path": rel_of(full), "items": items, "up": int(not CFG.read_only)})
 
     def api_media(self, rel):
-        full = safe_path(rel)
-        if not full or not os.path.isdir(full):
+        full = safe_path(rel, allow_root=True)
+        if full == VROOT:
+            folders = all_shared()
+        elif full and os.path.isdir(full):
+            folders = [full]
+        else:
             return self.send_json({"error": "not found"}, 404)
-        items, truncated = scan_media(full)
-        self.send_json({"path": rel_of(full), "items": items, "truncated": truncated})
+        items, truncated = scan_media(folders)
+        self.send_json({"path": "" if full == VROOT else rel_of(full), "items": items,
+                        "truncated": truncated, "up": int(not CFG.read_only and full != VROOT)})
 
     def api_remux(self, rel):
         full = safe_path(rel)
@@ -908,18 +962,21 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- ZIP download
     def serve_zip(self, rels, head):
-        targets = []
+        targets, everything = [], False
         for r in rels:
-            full = safe_path(r)
-            if full and os.path.exists(full) and full not in targets:
-                targets.append(full)
+            full = safe_path(r, allow_root=True)
+            if full == VROOT or full == CFG.root and not CFG.shares:
+                everything = True
+            for c in (all_shared() if full == VROOT else [full] if full else []):
+                if os.path.exists(c) and c not in targets:
+                    targets.append(c)
         if not targets:
             return self.send_plain(400, "Nothing selected")
         entries = collect_entries(targets)
         if not entries:
             return self.send_plain(400, "No readable files in the selection")
 
-        if targets == [CFG.root]:
+        if everything:
             zipname = "all-files.zip"
         elif len(targets) == 1:
             base = os.path.basename(targets[0])
@@ -963,6 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
         if CFG.read_only:
             return refuse(403, "Uploads are turned off (--read-only)")
         folder = safe_path(q.get("dir", [""])[0])
+        if folder is None and CFG.shares and not q.get("dir", [""])[0].strip("/"):
+            return refuse(400, "Open one of the shared folders to upload into it")
         if not folder or not os.path.isdir(folder):
             return refuse(404, "Folder not found")
         try:
@@ -1318,7 +1377,7 @@ padding:10px 16px;border-radius:14px;opacity:0;transition:opacity .2s;pointer-ev
 const TOKEN="__TOKEN__",READONLY=!!"__RO__";
 const $=s=>document.querySelector(s);
 const store={get(k,d){try{const v=localStorage.getItem(k);return v===null?d:v}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
-const S={path:'',mode:'files',items:[],view:store.get('view','grid'),sort:store.get('sort','name'),q:'',selecting:false,sel:new Set()};
+const S={canUp:!READONLY,path:'',mode:'files',items:[],view:store.get('view','grid'),sort:store.get('sort','name'),q:'',selecting:false,sel:new Set()};
 const ICON={dir:'📁',image:'🖼️',video:'🎬',audio:'🎵',pdf:'📕',text:'📝',archive:'🗜️',other:'📄'};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const enc=p=>p.split('/').map(encodeURIComponent).join('/');
@@ -1330,7 +1389,7 @@ const extOf=n=>n.includes('.')?n.split('.').pop().toLowerCase():'';
 function human(n){const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(n<10?1:0):n)+' '+u[i]}
 const fmtDate=t=>new Date(t*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
 function toast(m,ms){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove('show'),ms||2400)}
-if(READONLY)$('#upBtn').hidden=true;
+$('#upBtn').hidden=READONLY;
 
 /* ---------- loading & routing:  #/path   or  #/path?photos ---------- */
 let loadSeq=0;
@@ -1344,7 +1403,7 @@ async function load(path,mode){
   if(r.status===401){location.href='/';return}
   if(!r.ok){toast(r.status===403?'No permission for this folder':'Folder not found');return}
   const d=await r.json();
-  S.path=d.path;S.mode=mode;S.items=d.items;S.sel.clear();S.q='';$('#q').value='';
+  S.path=d.path;S.mode=mode;S.items=d.items;S.canUp=!READONLY&&!!d.up;$('#upBtn').hidden=!S.canUp;S.sel.clear();S.q='';$('#q').value='';
   if(d.truncated)toast('Showing the first '+d.items.length+' items');
   render();scrollTo(0,0);
 }
@@ -1421,7 +1480,7 @@ function openMenu(){
   if(S.mode==='files'){h+='<div class="lbl">Sort by</div>'+sorts.map(([k,l])=>`<button data-sort="${k}" class="${S.sort===k?'on':''}">${l}</button>`).join('')+'<hr>'}
   h+=S.mode==='photos'?'<button data-act="files">📁  Back to folders</button>':'<button data-act="photos">📅  Photos timeline</button>';
   h+='<button data-act="zip">🗜  Download this folder (ZIP)</button>';
-  if(!READONLY)h+='<button data-act="upload">⬆︎  Upload files here</button>';
+  if(S.canUp)h+='<button data-act="upload">⬆︎  Upload files here</button>';
   h+='<button data-act="refresh">↻  Refresh</button>';
   const m=$('#menu');m.innerHTML=h;m.style.top=($('#hdr').offsetHeight+4)+'px';m.hidden=false;$('#scrim').hidden=false;
 }
@@ -1566,9 +1625,19 @@ def main(argv=None):
         default_root = os.getcwd()
 
     ap = argparse.ArgumentParser(prog="phone-share",
-                                 description="Share a folder over Wi-Fi with a fast, mobile-friendly web UI.")
-    ap.add_argument("folder", nargs="?", default=default_root,
-                    help="folder to share (default: internal storage in Termux, else current folder)")
+                                 description="Share folders and files over Wi-Fi with a fast, mobile-friendly web UI.",
+                                 epilog="examples:\n"
+                                        "  phone-share                                  share internal storage\n"
+                                        "  phone-share ~/storage/dcim                   share one folder\n"
+                                        "  phone-share ~/storage/dcim ~/storage/downloads/CV.pdf\n"
+                                        "                                               share only these items\n"
+                                        "  phone-share --exclude '*.apk' --exclude Android",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("paths", nargs="*", metavar="path",
+                    help="folders and/or files to share (default: internal storage in Termux, "
+                         "else the current folder). Give several to share only those.")
+    ap.add_argument("-x", "--exclude", action="append", default=[], metavar="PATTERN",
+                    help="hide names matching PATTERN, e.g. '*.apk' or 'Android' (repeatable)")
     ap.add_argument("-p", "--port", type=int, default=8080)
     ap.add_argument("--pin", help="PIN for the page (default: random 4 digits)")
     ap.add_argument("--no-pin", action="store_true", help="no PIN (trusted networks only)")
@@ -1578,9 +1647,22 @@ def main(argv=None):
     ap.add_argument("-V", "--version", action="version", version=f"phone-share {__version__}")
     args = ap.parse_args(argv)
 
-    CFG.root = os.path.abspath(os.path.expanduser(args.folder))
-    if not os.path.isdir(CFG.root):
-        sys.exit(f"Not a folder: {CFG.root}")
+    paths = [os.path.abspath(os.path.expanduser(p)) for p in (args.paths or [default_root])]
+    for p in paths:
+        if not os.path.exists(p):
+            sys.exit(f"Not found: {p}")
+    CFG.exclude = args.exclude
+    if len(paths) == 1 and os.path.isdir(paths[0]):
+        CFG.root, CFG.shares = paths[0], {}
+    else:
+        CFG.root, CFG.shares = "", {}
+        for p in dict.fromkeys(paths):                     # keep order, drop duplicates
+            name = os.path.basename(p.rstrip(os.sep)) or p
+            n, stem = 2, name
+            while name in CFG.shares:
+                name = f"{stem} ({n})"
+                n += 1
+            CFG.shares[name] = p
     CFG.pin = None if args.no_pin else (args.pin or f"{secrets.randbelow(10**4):04d}")
     CFG.token = secrets.token_urlsafe(18)
     CFG.hidden = args.hidden
@@ -1593,7 +1675,14 @@ def main(argv=None):
 
     url = f"http://{local_ip()}:{args.port}"
     print(f"\n  Phone Share {__version__}")
-    print(f"  📂  Sharing   {CFG.root}")
+    if CFG.shares:
+        print(f"  📂  Sharing   only these {len(CFG.shares)} items:")
+        for p in CFG.shares.values():
+            print(f"                {'📁' if os.path.isdir(p) else '📄'} {p}")
+    else:
+        print(f"  📂  Sharing   {CFG.root}")
+    if CFG.exclude:
+        print(f"  🙈  Hidden    {', '.join(CFG.exclude)}")
     print(f"  📱  Open      {url}   (same Wi-Fi or hotspot)")
     if CFG.pin:
         print(f"  🔑  PIN       {CFG.pin}")
