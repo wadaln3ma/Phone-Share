@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0 — 2026-12-15
+- Choose the name of every download (single files keep their extension; ZIPs get `.zip`)
+- 🚚 Move to iPhone: optionally delete files from the Android phone once they have been fully
+  downloaded — resumed downloads count, interrupted or changed files are never deleted
+- Rename and delete files and folders from the web app (Select → ✏️ / 🗑, or in the viewer)
+- Selection *Download* sends a single file as itself instead of a one-file ZIP
+- Torrents saved with *move* show as "Moved to the iPhone"
+- New option `--no-edit` (rename/delete/move are also off with `--read-only`)
+
 ## 1.1.0 — 2026-12-09
 - 🧲 Torrent downloader: add magnet links, download links or `.torrent` files from the iPhone;
   the Android phone downloads them with aria2 (`pkg install aria2`), then *Save to iPhone*

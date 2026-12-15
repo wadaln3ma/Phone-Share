@@ -42,6 +42,7 @@ exactly what you want — one file, a selection, or whole folders as a ZIP.
 - **⬇️ Fast, resumable downloads** – zero-copy sending; interrupted downloads continue where they stopped
 - **🗜 ZIP anything** – pick files and folders, get one ZIP with a real progress bar (files over 4 GB are fine, no temp files)
 - **⬆️ Upload back** – send files from the iPhone to the Android phone (keeps photo dates)
+- **🚚 Move, rename, delete** – name your downloads, *move* files to the iPhone (they're removed from the Android phone once fully downloaded), rename or delete right from the browser
 - **🎯 Share only what you choose** – specific folders and files, everything else stays invisible; hide patterns like `*.apk`
 - **🧲 Torrents from the iPhone** – paste a magnet link, the Android phone downloads it, then tap *Save to iPhone* *(needs aria2)*
 - **🔑 PIN protected** – random PIN each run, lockout after 5 wrong tries, QR-code login
@@ -60,7 +61,7 @@ phone-share
 You'll see something like:
 
 ```
-  Phone Share 1.1.0
+  Phone Share 1.2.0
   📂  Sharing   /storage/emulated/0
   📱  Open      http://192.168.1.23:8080   (same Wi-Fi or hotspot)
   🔑  PIN       4827
@@ -115,6 +116,7 @@ phone-share [path ...] [options]
   --read-only         disable uploads
   --hidden            show hidden (dot) files
   --no-wakelock       don't keep Termux awake
+  --no-edit           no renaming, deleting or moving from the web app
   --torrent-dir DIR   where torrents are saved (default: Download/Torrents)
   --seed              keep seeding finished torrents up to ratio 1.0
   --no-torrents       turn off the torrent downloader
@@ -137,6 +139,19 @@ Give the items you want after `phone-share`. The other device sees just those at
 level; nothing outside them can be opened, even by typing an address by hand. Uploads go
 into the shared folders you open. `--exclude` hides matching names everywhere (listings,
 ZIPs, the Photos timeline and direct links).
+
+## 🚚 Download, move, rename, delete
+
+- **Choose the name**: every download asks for a name first. One file keeps its own
+  extension; several files or a folder come as one `.zip`.
+- **Move instead of copy**: tick it in the download box and the files are deleted from the
+  Android phone *only after every byte has reached the iPhone*. An interrupted download
+  deletes nothing (Safari can resume it, and the move still completes). Files that changed
+  meanwhile are kept, and so are hidden files that weren't in the ZIP.
+- **Rename / delete**: tap *Select*, pick items, then ✏️ or 🗑 — or use the buttons in the viewer.
+  The shared folder itself (and each chosen item when sharing several) is never deleted.
+
+`--read-only` or `--no-edit` turn all of this off.
 
 ## 📲 iPhone tips
 

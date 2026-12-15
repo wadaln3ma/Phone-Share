@@ -50,7 +50,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -77,6 +77,7 @@ class CFG:
     token = ""
     hidden = False
     read_only = False
+    edit = True       # rename / delete / move from the web app (off with --read-only or --no-edit)
 
 
 # =========================================================================== file types
@@ -248,6 +249,78 @@ def clean_filename(name):
         stem, ext = os.path.splitext(name)
         name = stem[:-1] + ext
     return name
+
+
+def can_modify(full):
+    """True for a real file/folder inside what is shared, but never the shared folder(s) themselves."""
+    if not full or full == VROOT or not os.path.lexists(full):
+        return False
+    full = os.path.normpath(full)
+    return full not in {os.path.normpath(p) for p in all_shared()}
+
+
+def remove_path(full):
+    if os.path.isdir(full) and not os.path.islink(full):
+        shutil.rmtree(full)
+    else:
+        os.remove(full)
+
+
+def download_name(raw, ext):
+    """Name chosen on the iPhone for a download; keeps the expected extension."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    name = clean_filename(raw)
+    if ext and not name.lower().endswith(ext.lower()):
+        name += ext
+    return name
+
+
+class MoveTracker:
+    """For "move" downloads: delete the file once every byte of it has been sent.
+
+    Safari may fetch a file in several range requests (resume after a drop), so we
+    collect the byte ranges actually delivered and delete when they cover the file,
+    as long as the file hasn't changed meanwhile."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.files = {}
+
+    def sent(self, full, st, start, stop):
+        sig = (st.st_size, st.st_mtime_ns)
+        with self.lock:
+            rec = self.files.get(full)
+            if not rec or rec["sig"] != sig:
+                rec = self.files[full] = {"sig": sig, "r": []}
+            if stop > start:
+                rec["r"] = self.merge(rec["r"] + [(start, stop)])
+            done = sig[0] == 0 or rec["r"] == [(0, sig[0])]
+            if done:
+                del self.files[full]
+        if done:
+            try:
+                now = os.stat(full)
+                if (now.st_size, now.st_mtime_ns) == sig and can_modify(full):
+                    os.remove(full)
+                    return True
+            except OSError:
+                pass
+        return False
+
+    @staticmethod
+    def merge(ranges):
+        out = []
+        for a, b in sorted(ranges):
+            if out and a <= out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], b))
+            else:
+                out.append((a, b))
+        return out
+
+
+MOVES = MoveTracker()
 
 
 def unique_path(folder, name):
@@ -717,6 +790,8 @@ class Torrents:
             state = status
         else:
             state = "meta" if meta else "downloading"
+        if state in ("done", "seeding") and path and not os.path.lexists(path):
+            state = "gone"                             # saved to the iPhone with "move"
         name = (os.path.basename(path) if path else "") or self.names.get(gid) or "Getting torrent info…"
         rel = share_rel(path) if path else None
         return {"id": gid, "name": name, "state": state, "size": total, "done": done,
@@ -1018,6 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             page = (APP_HTML.replace("__TOKEN__", CFG.token if CFG.pin else "")
                     .replace("__RO__", "1" if CFG.read_only else "")
+                    .replace("__ED__", "1" if CFG.edit and not CFG.read_only else "")
                     .replace("__VER__", __version__)
                     .replace("__TOR__", "1" if TORRENTS.enabled and not CFG.read_only else ""))
             return self.send_bytes(page.encode(), "text/html; charset=utf-8", 200,
@@ -1031,13 +1107,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/torrents":
             return self.api_torrents()
         if path.startswith("/raw/"):
-            return self.serve_raw(safe_path(urllib.parse.unquote(path[5:])), download="dl" in q, head=head)
+            dl = "dl" in q
+            return self.serve_raw(safe_path(urllib.parse.unquote(path[5:])), download=dl, head=head,
+                                  name=q.get("name", [""])[0] if dl else None,
+                                  move=dl and "move" in q and CFG.edit)
         if path.startswith("/remuxed/"):
             return self.serve_remuxed(safe_path(urllib.parse.unquote(path[9:])), head)
         if path.startswith("/thumb/"):
             return self.serve_thumb(safe_path(urllib.parse.unquote(path[7:])), head)
         if path == "/zip":
-            return self.serve_zip(q.get("p", []), head)
+            return self.serve_zip(q.get("p", []), head, q.get("name", [""])[0])
         self.send_plain(404, "Not found")
 
     def do_POST(self):
@@ -1066,7 +1145,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed(q):
             return self.send_plain(401, "PIN required")
         if url.path == "/zip":
-            return self.serve_zip(form.get("p", []), False)
+            return self.serve_zip(form.get("p", []), False, form.get("name", [""])[0],
+                                  move=bool(form.get("move")) and CFG.edit)
+        if url.path == "/api/rename":
+            return self.api_rename(form.get("p", [""])[0], form.get("name", [""])[0])
+        if url.path == "/api/delete":
+            return self.api_delete(form.get("p", []))
         if url.path == "/api/torrents/add":
             return self.torrent_do(lambda: {"added": TORRENTS.add_uris(form.get("uri", [""])[0])})
         if url.path == "/api/torrents/act":
@@ -1165,7 +1249,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(status)
 
     # ---- single file: Range + If-Range + ETag (resumable downloads, video seeking)
-    def serve_raw(self, full, download=False, head=False, cache=None, name=None):
+    def serve_raw(self, full, download=False, head=False, cache=None, name=None, move=False):
         if not full or not os.path.isfile(full):
             return self.send_plain(404, "Not found")
         try:
@@ -1176,7 +1260,9 @@ class Handler(BaseHTTPRequestHandler):
         etag = f'"{st.st_mtime_ns:x}-{size:x}"'
         lastmod = formatdate(st.st_mtime, usegmt=True)
         kind, ext = kind_of(full)
-        name = name or os.path.basename(full)
+        base = os.path.basename(full)
+        name = download_name(name, os.path.splitext(base)[1]) or base
+        move = move and can_modify(full)
 
         if not download and self.headers.get("If-None-Match") == etag:
             self.send_response(304)
@@ -1224,18 +1310,22 @@ class Handler(BaseHTTPRequestHandler):
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
-        if head or length == 0:
+        if head:
+            return
+        if length == 0:
+            if move and MOVES.sent(full, st, 0, 0):
+                self.note(f"🚚  moved {rel_of(full)} (deleted from this phone)")
             return
 
         tid = None
         if download:
-            self.note(f"⬇  {rel_of(full)}  ({human(size)})" if start == 0
+            self.note(f"⬇  {rel_of(full)}  ({human(size)}){'  · move' if move else ''}" if start == 0
                       else f"⏯  resuming {rel_of(full)} at {human(start)}")
             tid = TRANSFERS.start(name, length)
-        ok = False
+        ok, pos = False, start
         try:
             with open(full, "rb") as f:
-                pos, left = start, length
+                left = length
                 while left > 0:                          # kernel-level copy in 8 MB steps
                     n = self.connection.sendfile(f, pos, min(8 * CHUNK, left)) or 0
                     if n <= 0:
@@ -1252,6 +1342,8 @@ class Handler(BaseHTTPRequestHandler):
                 TRANSFERS.end(tid, ok)
                 if not ok:
                     self.note(f"✖  {name} interrupted (Safari can resume it)")
+            if move and MOVES.sent(full, st, start, pos):
+                self.note(f"🚚  moved {rel_of(full)} (deleted from this phone)")
 
     def serve_remuxed(self, full, head):
         if not full or not os.path.isfile(full) or not FFMPEG:
@@ -1278,7 +1370,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_plain(404, "No thumbnail")
 
     # ---- ZIP download
-    def serve_zip(self, rels, head):
+    def serve_zip(self, rels, head, name="", move=False):
         targets, everything = [], False
         for r in rels:
             full = safe_path(r, allow_root=True)
@@ -1300,6 +1392,7 @@ class Handler(BaseHTTPRequestHandler):
             zipname = (base if os.path.isdir(targets[0]) else os.path.splitext(base)[0]) + ".zip"
         else:
             zipname = f"{len(entries)}-files.zip"
+        zipname = download_name(name, ".zip") or zipname
 
         z = ZipStream(entries)
         total = z.total_size()
@@ -1327,6 +1420,84 @@ class Handler(BaseHTTPRequestHandler):
             TRANSFERS.end(tid, ok)
         dt = max(time.time() - t0, 0.001)
         self.note(f"✔  {zipname} done in {dt:.0f}s ({human(total / dt)}/s)" if ok else f"✖  {zipname} cancelled")
+        if ok and move:
+            n = self.delete_sent(entries, targets)
+            self.note(f"🚚  moved {n} file{'s' if n != 1 else ''} (deleted from this phone)")
+
+    @staticmethod
+    def delete_sent(entries, targets):
+        """After a complete "move" ZIP: delete the files that went into it (if unchanged),
+        then folders the move left empty. Files that weren't in the ZIP are kept."""
+        n = 0
+        for fp, _arc, size, mtime, _mode in entries:
+            try:
+                st = os.stat(fp)
+                if st.st_size == size and st.st_mtime == mtime and can_modify(fp):
+                    os.remove(fp)
+                    n += 1
+            except OSError:
+                pass
+        for t in targets:
+            if os.path.isdir(t) and not os.path.islink(t):
+                for dirpath, _dirs, _files in sorted(os.walk(t), key=lambda w: -len(w[0])):
+                    if can_modify(dirpath):
+                        try:
+                            os.rmdir(dirpath)            # only succeeds when empty
+                        except OSError:
+                            pass
+        return n
+
+    # ---- rename & delete
+    def edit_refused(self):
+        if CFG.read_only:
+            return "The phone is in read-only mode."
+        if not CFG.edit:
+            return "Renaming and deleting are turned off (--no-edit)."
+        return ""
+
+    def api_rename(self, rel, new):
+        off = self.edit_refused()
+        if off:
+            return self.send_json({"error": off}, 403)
+        full = safe_path(rel)
+        if not can_modify(full):
+            return self.send_json({"error": "This item can't be renamed."}, 400)
+        new = (new or "").strip()
+        name = clean_filename(new) if new.strip(". ") else ""
+        if not name:
+            return self.send_json({"error": "Type a name."}, 400)
+        dest = os.path.join(os.path.dirname(full), name)
+        if os.path.basename(full) == name:
+            return self.send_json({"ok": True, "name": name, "path": rel_of(dest)})
+        if os.path.lexists(dest) and os.path.normcase(dest) != os.path.normcase(full):
+            return self.send_json({"error": f"“{name}” already exists here."}, 409)
+        try:
+            os.rename(full, dest)
+        except OSError as e:
+            return self.send_json({"error": f"Couldn't rename: {e.strerror or e}"}, 500)
+        self.note(f"✏️   {rel_of(full)}  →  {name}")
+        self.send_json({"ok": True, "name": name, "path": rel_of(dest)})
+
+    def api_delete(self, rels):
+        off = self.edit_refused()
+        if off:
+            return self.send_json({"error": off}, 403)
+        done, failed = 0, []
+        for r in rels:
+            full = safe_path(r)
+            if not can_modify(full):
+                failed.append(r)
+                continue
+            try:
+                remove_path(full)
+                done += 1
+                self.note(f"🗑   deleted {rel_of(full)}")
+            except OSError:
+                failed.append(r)
+        if not done:
+            return self.send_json({"error": ("Couldn't delete " + ", ".join(failed)) if failed
+                                   else "Nothing selected"}, 400)
+        self.send_json({"ok": True, "deleted": done, "failed": failed})
 
     # ---- upload (raw body streamed straight to disk; no multipart parsing, no RAM limits)
     def handle_upload(self, q):
@@ -1681,13 +1852,24 @@ padding:10px 16px;border-radius:14px;opacity:0;transition:opacity .2s;pointer-ev
 #tUri{flex:1;min-width:0;height:42px;font:inherit;font-size:16px;padding:10px 12px;border-radius:10px;border:0;background:var(--card2);color:var(--txt);outline:none;resize:none}
 #tTitle{flex:1;text-align:center;font-weight:700;font-size:18px}
 .tnote{color:var(--mut);font-size:12.5px;padding:4px 6px;text-align:center}.tnote a{color:var(--acc)}
+#selInfo{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#sheet{position:fixed;inset:0;z-index:50;background:#0009;display:flex;align-items:center;justify-content:center;padding:16px}
+.sh{width:100%;max-width:440px;background:var(--card);border-radius:18px;padding:18px 16px 16px;display:flex;flex-direction:column;gap:14px;box-shadow:0 20px 60px #000a}
+.shT{font-weight:700;font-size:17px;text-align:center}
+.shN{display:flex;align-items:center;background:var(--card2);border-radius:10px;padding:0 12px}
+#shName{flex:1;min-width:0;font:inherit;font-size:16px;border:0;background:transparent;color:var(--txt);outline:none;padding:11px 0}
+#shExt{color:var(--mut);padding-left:2px}
+.tg{display:flex;gap:10px;align-items:flex-start;font-size:14.5px;cursor:pointer}
+.tg input{width:20px;height:20px;margin:1px 0 0;accent-color:var(--bad);flex:none}
+.tg small{display:block;color:var(--mut);font-size:12.5px;margin-top:2px}
+.shB{display:flex;gap:10px}.shB button{flex:1;padding:12px}
 </style></head><body>
 <header id="hdr">
   <div class="row"><div id="crumbs"></div><button id="torBtn" class="icon" aria-label="Torrents" hidden>🧲</button><button id="upBtn" class="icon" aria-label="Upload here">⬆︎</button><button id="selBtn" class="ghost">Select</button></div>
   <div class="row"><input id="q" type="search" placeholder="Search" autocomplete="off"><button id="viewBtn" class="icon" aria-label="Toggle view">☰</button><button id="menuBtn" class="icon" aria-label="More">⋯</button></div>
 </header>
 <main id="list"></main>
-<footer id="selbar" class="bar" hidden><span id="selInfo"></span><button id="selAll">All</button><button id="zipBtn" class="primary">Download ZIP</button></footer>
+<footer id="selbar" class="bar" hidden><span id="selInfo"></span><button id="selAll">All</button><button id="renBtn" class="icon" aria-label="Rename">✏️</button><button id="delBtn" class="icon" aria-label="Delete">🗑</button><button id="zipBtn" class="primary">Download</button></footer>
 <footer id="up" class="bar" hidden><div class="top"><span id="upTxt"></span><button id="upCancel">Cancel</button></div><div class="prog"><div id="upBar"></div></div><div id="upSub"></div></footer>
 <section id="tor" hidden>
   <header><div class="row"><button id="tBack" class="ghost">‹ Files</button><div id="tTitle">Torrents</div><button id="tFileBtn" class="icon" aria-label="Add a .torrent file">📄</button></div>
@@ -1697,15 +1879,21 @@ padding:10px 16px;border-radius:14px;opacity:0;transition:opacity .2s;pointer-ev
 <input id="tFileIn" type="file" hidden>
 <div id="scrim" hidden></div><div id="menu" hidden></div>
 <div id="viewer" hidden>
-  <div class="vtop"><button id="vClose" aria-label="Close">✕</button><div id="vTitle"></div><a id="vDl" class="btn" aria-label="Download">⬇︎</a></div>
+  <div class="vtop"><button id="vClose" aria-label="Close">✕</button><div id="vTitle"></div><button id="vDl" aria-label="Download">⬇︎</button></div>
   <div id="vStage"><div id="vBody"></div><button id="vPrev" class="nav">‹</button><button id="vNext" class="nav">›</button></div>
   <div class="vbot" id="vBot"></div>
 </div>
 <form id="zipForm" method="post" action="/zip" hidden></form>
+<div id="sheet" hidden><div class="sh">
+  <div class="shT" id="shTitle"></div>
+  <div class="shN"><input id="shName" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done"><span id="shExt"></span></div>
+  <label class="tg" id="shMoveRow"><input type="checkbox" id="shMove"><span>Move instead of copy<small>Deletes it from the Android phone once it has fully downloaded to the iPhone</small></span></label>
+  <div class="shB"><button id="shCancel">Cancel</button><button id="shGo" class="primary"></button></div>
+</div></div>
 <input id="fileIn" type="file" multiple hidden>
 <div id="toast"></div>
 <script>
-const TOKEN="__TOKEN__",READONLY=!!"__RO__",TOR=!!"__TOR__";
+const TOKEN="__TOKEN__",READONLY=!!"__RO__",TOR=!!"__TOR__",ED=!!"__ED__";
 const $=s=>document.querySelector(s);
 const store={get(k,d){try{const v=localStorage.getItem(k);return v===null?d:v}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 const S={canUp:!READONLY,path:'',mode:'files',items:[],view:store.get('view','grid'),sort:store.get('sort','name'),q:'',selecting:false,sel:new Set()};
@@ -1722,6 +1910,7 @@ const fmtDate=t=>new Date(t*1000).toLocaleDateString(undefined,{year:'numeric',m
 function toast(m,ms){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove('show'),ms||2400)}
 $('#upBtn').hidden=READONLY;
 if(TOR)$('#torBtn').hidden=false;
+$('#renBtn').hidden=$('#delBtn').hidden=!ED;
 
 /* ---------- loading & routing:  #/path   or  #/path?photos ---------- */
 let loadSeq=0;
@@ -1804,7 +1993,7 @@ function updateBar(){
   if(!S.selecting)return;
   let n=0,sz=0,dirs=0;for(const it of S.items)if(S.sel.has(relOf(it))){n++;if(it.d)dirs++;else sz+=it.s}
   $('#selInfo').textContent=n?`${n} selected · ${human(sz)}${dirs?` + ${dirs} folder${dirs>1?'s':''}`:''}`:'Tap items to select';
-  $('#zipBtn').disabled=!n;$('#selAll').textContent=(n&&n>=VIS.length)?'None':'All';
+  $('#zipBtn').disabled=$('#delBtn').disabled=!n;$('#renBtn').disabled=n!==1;$('#selAll').textContent=(n&&n>=VIS.length)?'None':'All';
 }
 function setSelecting(on){S.selecting=on;if(!on)S.sel.clear();render()}
 
@@ -1826,7 +2015,7 @@ $('#menu').addEventListener('click',e=>{const b=e.target.closest('button');if(!b
   if(b.dataset.sort){S.sort=b.dataset.sort;store.set('sort',S.sort);render();return}
   const a=b.dataset.act;
   if(a==='photos')go(S.path,'photos');else if(a==='files')go(S.path,'files');
-  else if(a==='zip')downloadZip([S.path||'.']);else if(a==='upload')$('#fileIn').click();else if(a==='refresh')load(S.path,S.mode);
+  else if(a==='zip')download([{rel:S.path||'.',name:S.path?S.path.split('/').pop():'all-files',dir:true}]);else if(a==='upload')$('#fileIn').click();else if(a==='refresh')load(S.path,S.mode);
   else if(a==='torrents')location.hash='#torrents'});
 
 /* ---------- interactions ---------- */
@@ -1834,12 +2023,74 @@ $('#q').addEventListener('input',e=>{S.q=e.target.value;render()});
 $('#viewBtn').onclick=()=>{S.view=S.view==='grid'?'list':'grid';store.set('view',S.view);render()};
 $('#selBtn').onclick=()=>setSelecting(!S.selecting);
 $('#selAll').onclick=()=>{const all=S.sel.size>=VIS.length;S.sel.clear();if(!all)VIS.forEach(it=>S.sel.add(relOf(it)));render()};
-$('#zipBtn').onclick=()=>downloadZip([...S.sel]);
-function downloadZip(paths){
-  if(!paths.length)return;const f=$('#zipForm');f.innerHTML='';
-  for(const p of paths){const i=document.createElement('input');i.type='hidden';i.name='p';i.value=p;f.appendChild(i)}
-  f.submit();toast('Preparing ZIP… confirm the download in Safari');
+/* ---------- download (choose a name, optionally move) · rename · delete ---------- */
+const parentOf=r=>r.includes('/')?r.slice(0,r.lastIndexOf('/')):'';
+function splitName(n,isDir){if(isDir)return[n,''];const i=n.lastIndexOf('.');return i>0?[n.slice(0,i),n.slice(i)]:[n,'']}
+function sheet({title,value,ext='',button,move=false,selectTo=-1}){return new Promise(res=>{
+  const sh=$('#sheet'),inp=$('#shName');
+  $('#shTitle').textContent=title;inp.value=value;$('#shExt').textContent=ext;
+  $('#shMoveRow').hidden=!move;$('#shMove').checked=false;$('#shGo').textContent=button;$('#shGo').classList.remove('danger');
+  $('#shMove').onchange=()=>{$('#shGo').textContent=$('#shMove').checked?'Move to iPhone':button};
+  sh.hidden=false;
+  if(selectTo>=0)setTimeout(()=>{inp.focus();inp.setSelectionRange(0,selectTo)},60);
+  const done=v=>{sh.hidden=true;inp.blur();$('#shGo').onclick=$('#shCancel').onclick=sh.onclick=inp.onkeydown=null;res(v)};
+  $('#shGo').onclick=()=>{const n=inp.value.trim();if(!n){inp.focus();return}done({name:n+ext,move:move&&$('#shMove').checked})};
+  $('#shCancel').onclick=()=>done(null);sh.onclick=e=>{if(e.target===sh)done(null)};
+  inp.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('#shGo').click()}};
+})}
+async function post(url,data){
+  const body=new URLSearchParams();for(const[k,v]of Object.entries(data))[].concat(v).forEach(x=>body.append(k,x));
+  try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
+    if(r.status===401){location.href='/';return null}
+    const j=await r.json().catch(()=>({error:'Error '+r.status}));if(j.error){toast(j.error,4500);return null}return j}
+  catch(e){toast('Phone not reachable');return null}}
+/* list: [{rel,name,dir}] — one file downloads as itself, anything else as one ZIP */
+async function download(list){
+  if(!list.length)return;const one=list.length===1&&!list[0].dir;let stem,ext;
+  if(one)[stem,ext]=splitName(list[0].name);else{ext='.zip';stem=list.length===1?list[0].name:`${list.length} items`}
+  const r=await sheet({title:one?'Download file':'Download as ZIP',value:stem,ext,button:'Download',move:ED});
+  if(!r)return;
+  if(one)location.href=rawUrl(list[0].rel,1)+'&name='+encodeURIComponent(r.name)+(r.move?'&move=1':'');
+  else{const f=$('#zipForm');f.innerHTML='';
+    const add=(k,v)=>{const i=document.createElement('input');i.type='hidden';i.name=k;i.value=v;f.appendChild(i)};
+    list.forEach(x=>add('p',x.rel));add('name',r.name);if(r.move)add('move','1');f.submit()}
+  toast(r.move?'Confirm the download in Safari · it leaves the Android phone once fully downloaded'
+    :one?'Confirm the download in Safari':'Preparing ZIP… confirm the download in Safari',r.move?5000:2600);
+  if(r.move){if(S.selecting)setSelecting(false);watchMove(list.map(x=>x.rel))}
 }
+/* after a "move", watch until the items are gone from the Android phone, then refresh */
+let mv=null;
+function watchMove(rels){
+  clearInterval(mv);const t0=Date.now(),left=new Set(rels.map(r=>r==='.'?'':r));
+  async function gone(rel){
+    const name=rel.split('/').pop();
+    if(rel){const r=await fetch('/api/list?p='+encodeURIComponent(parentOf(rel)),{cache:'no-store'});
+      if(r.status===404)return true;if(!r.ok)return false;
+      const it=(await r.json()).items.find(i=>i.n===name);if(!it)return true;if(!it.d)return false}
+    const r=await fetch('/api/list?p='+encodeURIComponent(rel),{cache:'no-store'});
+    return r.status===404||(r.ok&&!(await r.json()).items.length)}
+  mv=setInterval(async()=>{
+    if(Date.now()-t0>30*60e3){clearInterval(mv);return}
+    try{for(const r of[...left])if(await gone(r))left.delete(r)}catch(e){return}
+    if(left.size)return;clearInterval(mv);toast('✓ Moved to iPhone · removed from the Android phone',3500);
+    if(T.open)return;
+    const here=S.path;if(rels.some(r=>r&&r!=='.'&&(here===r||here.startsWith(r+'/'))))go(parentOf(rels[0]));else load(here,S.mode)},4000)}
+async function renameItem(rel,name,isDir){
+  const [stem]=splitName(name,isDir);
+  const r=await sheet({title:'Rename',value:name,button:'Rename',selectTo:stem.length});
+  if(!r||r.name===name)return null;
+  const j=await post('/api/rename',{p:rel,name:r.name});if(j)toast('✓ Renamed');return j}
+async function deleteItems(rels,label){
+  if(!confirm(`Delete ${label} from the Android phone?\n\nThis can't be undone.`))return false;
+  const j=await post('/api/delete',{p:rels});if(!j)return false;
+  toast(j.failed&&j.failed.length?`Deleted ${j.deleted}, ${j.failed.length} couldn't be deleted`:'🗑 Deleted',3000);return true}
+const selected=()=>S.items.filter(it=>S.sel.has(relOf(it)));
+$('#zipBtn').onclick=()=>download(selected().map(it=>({rel:relOf(it),name:it.n,dir:!!it.d})));
+$('#renBtn').onclick=async()=>{const it=selected()[0];if(!it)return;
+  if(await renameItem(relOf(it),it.n,!!it.d)){setSelecting(false);load(S.path,S.mode)}};
+$('#delBtn').onclick=async()=>{const its=selected();if(!its.length)return;
+  const label=its.length===1?`“${its[0].n}”${its[0].d?' and everything in it':''}`:`${its.length} items`;
+  if(await deleteItems(its.map(relOf),label)){setSelecting(false);load(S.path,S.mode)}};
 let lp=null,lpFired=false;const L=$('#list');
 L.addEventListener('touchstart',e=>{const el=e.target.closest('.it');if(!el)return;lpFired=false;
   lp=setTimeout(()=>{lpFired=true;const it=VIS[+el.dataset.i];S.selecting=true;S.sel.add(relOf(it));
@@ -1896,7 +2147,7 @@ const msg=(icon,html)=>`<div class="msg"><div class="big">${icon}</div>${html}</
 const videoTag=src=>`<video src="${src}" controls playsinline autoplay preload="metadata"></video>`;
 function show(){
   const it=V.list[V.i];if(!it)return;const rel=relOf(it),B=$('#vBody'),seq=++V.seq,ext=esc(extOf(it.n));
-  stopMedia();$('#vTitle').textContent=it.n;$('#vDl').href=rawUrl(rel,1);
+  stopMedia();$('#vTitle').textContent=it.n;
   $('#vPrev').hidden=V.i<=0;$('#vNext').hidden=V.i>=V.list.length-1;
   const vlc=`<a class="btn" href="vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(absUrl(rel))}">Open in VLC</a>`;
   const copyBtn='<button data-copy>Copy link</button>';let extra='';
@@ -1913,6 +2164,7 @@ function show(){
     case 'text':B.innerHTML='<pre>Loading…</pre>';loadText(rel,seq);break;
     default:B.innerHTML=msg(ICON[it.k]||'📄',`${(ext||'File').toUpperCase()} · ${human(it.s)}<br>No preview for this type.`);
   }
+  if(ED)extra+='<button data-ren>Rename</button><button data-del style="color:#ff6b61">Delete</button>';
   $('#vBot').innerHTML=extra+`<div class="vinfo">${V.i+1} of ${V.list.length} · ${human(it.s)} · ${fmtDate(it.m)}</div>`;
   const nx=V.list[V.i+1];if(nx&&nx.k==='image'&&nx.w){const im=new Image();im.src=rawUrl(relOf(nx))}
 }
@@ -1936,7 +2188,13 @@ async function loadText(rel,seq){
 function step(d){const j=V.i+d;if(j>=0&&j<V.list.length){V.i=j;show()}}
 $('#vPrev').onclick=()=>step(-1);$('#vNext').onclick=()=>step(1);$('#vClose').onclick=()=>closeViewer(false);
 $('#vBody').addEventListener('click',e=>{if(e.target.matches('[data-remux]'))remux()});
-$('#vBot').addEventListener('click',e=>{if(e.target.matches('[data-copy]'))copy(absUrl(relOf(V.list[V.i])))});
+$('#vBot').addEventListener('click',async e=>{const it=V.list[V.i];if(!it)return;
+  if(e.target.matches('[data-copy]'))copy(absUrl(relOf(it)));
+  else if(e.target.matches('[data-ren]')){const j=await renameItem(relOf(it),it.n,false);
+    if(j){const n=j.name;if(it.r)it.r=j.path;it.n=n;show();load(S.path,S.mode)}}
+  else if(e.target.matches('[data-del]')){if(!await deleteItems([relOf(it)],`“${it.n}”`))return;
+    V.list.splice(V.i,1);load(S.path,S.mode);if(!V.list.length)closeViewer();else{V.i=Math.min(V.i,V.list.length-1);show()}}});
+$('#vDl').onclick=()=>{const it=V.list[V.i];if(it)download([{rel:relOf(it),name:it.n,dir:false}])};
 addEventListener('keydown',e=>{if(!V.open)return;if(e.key==='ArrowLeft')step(-1);else if(e.key==='ArrowRight')step(1);else if(e.key==='Escape')closeViewer(false)});
 let sx=0,sy=0,multi=false;const stage=$('#vStage');
 stage.addEventListener('touchstart',e=>{multi=e.touches.length>1;sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
@@ -1962,6 +2220,7 @@ const fmtEta=s=>s<60?s+'s left':s<3600?Math.round(s/60)+' min left':(s/3600).toF
 const plural=(n,w)=>n+' '+w+(n===1?'':'s');
 function torCard(t){
   const pct=t.size?Math.floor(t.done*1000/t.size)/10:0,fin=t.state==='done'||t.state==='seeding';let sub,cls='',b='';
+  if(t.state==='gone')return `<div class="tcard ok" data-id="${esc(t.id)}"><div class="tname">${esc(t.name)}</div><div class="prog"><div style="width:100%"></div></div><div class="tsub">✓ Moved to the iPhone · ${human(t.size)}</div><div class="tact"><button class="ghost" data-t="clear">Clear</button></div></div>`;
   if(fin){cls='ok';sub='✓ Done · '+human(t.size)+(t.state==='seeding'?` · seeding ↑ ${human(t.up)}/s`:'')}
   else if(t.state==='error'){cls='err';sub='⚠️ '+esc(t.err||'Download failed')}
   else if(t.state==='meta')sub='Getting torrent info… · '+(t.peers?plural(t.peers,'peer'):'looking for peers…');
@@ -1996,7 +2255,7 @@ $('#tFileIn').addEventListener('change',async e=>{const f=e.target.files[0];e.ta
 $('#tBack').onclick=()=>go(S.path||'','files');
 $('#tList').addEventListener('click',async e=>{const b=e.target.closest('[data-t]');if(!b)return;
   const id=b.closest('.tcard').dataset.id,t=T.items.find(x=>x.id===id),a=b.dataset.t;if(!t)return;
-  if(a==='save'){if(t.dir)downloadZip([t.rel]);else{location.href=rawUrl(t.rel,1);toast('Confirm the download in Safari')}return}
+  if(a==='save'){download([{rel:t.rel,name:t.name,dir:t.dir}]);return}
   if(a==='open'){go(t.dir?t.rel:t.rel.split('/').slice(0,-1).join('/'));return}
   if(a==='delete'&&!confirm(t.state==='done'||t.state==='seeding'
       ?`Delete “${t.name}” from the Android phone?\n\nSave it to your iPhone first if you want to keep it.`
@@ -2040,6 +2299,7 @@ def main(argv=None):
     ap.add_argument("--read-only", action="store_true", help="disable uploads")
     ap.add_argument("--hidden", action="store_true", help="show hidden (dot) files")
     ap.add_argument("--no-wakelock", action="store_true", help="don't hold a Termux wake lock")
+    ap.add_argument("--no-edit", action="store_true", help="no renaming, deleting or moving from the web app")
     ap.add_argument("--torrent-dir", help="where torrents are saved (default: Download/Torrents in the shared folder)")
     ap.add_argument("--seed", action="store_true", help="keep seeding finished torrents up to ratio 1.0")
     ap.add_argument("--no-torrents", action="store_true", help="turn off the torrent downloader")
@@ -2066,6 +2326,7 @@ def main(argv=None):
     CFG.token = secrets.token_urlsafe(18)
     CFG.hidden = args.hidden
     CFG.read_only = args.read_only
+    CFG.edit = not (args.read_only or args.no_edit)
     if args.torrent_dir:
         tdir = os.path.abspath(os.path.expanduser(args.torrent_dir))
     else:
@@ -2100,6 +2361,7 @@ def main(argv=None):
     if CFG.pin:
         print(f"  🔑  PIN       {CFG.pin}")
     print(f"  ⬆️   Uploads   {'off (read-only)' if CFG.read_only else 'on'}")
+    print(f"  ✏️   Editing   {'on (rename, delete, move)' if CFG.edit else 'off'}")
     if TORRENTS.enabled:
         print(f"  🧲  Torrents  on, saving to {tdir}")
         if share_rel(tdir) is None:
