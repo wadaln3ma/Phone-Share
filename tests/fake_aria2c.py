@@ -12,6 +12,9 @@ import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import time
+time.sleep(float(os.environ.get("FAKE_ARIA2_STARTUP", "0")))    # to test slow cold starts
+
 opts = {}
 for a in sys.argv[1:]:
     if a.startswith("--") and "=" in a:

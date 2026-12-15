@@ -50,7 +50,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -662,7 +662,8 @@ class Torrents:
                    "--summary-interval=0", "--console-log-level=warn", "--quiet=true"]
             self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL)
-            for _ in range(60):
+            deadline = time.time() + 20                # a cold start can be slow on some systems
+            while time.time() < deadline:
                 time.sleep(0.1)
                 if self.proc.poll() is not None:
                     raise TorrentError("aria2 failed to start.")

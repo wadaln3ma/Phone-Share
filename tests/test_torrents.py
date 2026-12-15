@@ -4,7 +4,6 @@ import http.client
 import json
 import os
 import shutil
-import stat
 import sys
 import tempfile
 import threading
@@ -18,14 +17,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import phone_share as ps  # noqa: E402
 
-FAKE = os.path.join(HERE, "fake_aria2c.py")
+FAKE_SCRIPT = os.path.join(HERE, "fake_aria2c.py")
+_WRAP_DIR = tempfile.mkdtemp(prefix="fake-aria2-")
+FAKE = os.path.join(_WRAP_DIR, "aria2c")
+with open(FAKE, "w") as _f:                 # run the fake with this same Python (fast, predictable)
+    _f.write(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_SCRIPT}" "$@"\n')
+os.chmod(FAKE, 0o755)
 FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 
 
 class TorrentTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.chmod(FAKE, os.stat(FAKE).st_mode | stat.S_IXUSR)
         cls.tmp = tempfile.mkdtemp()
         cls.root = os.path.join(cls.tmp, "root")
         os.makedirs(os.path.join(cls.root, "Download"))
@@ -38,6 +41,7 @@ class TorrentTest(unittest.TestCase):
         ps.TORRENTS = ps.Torrents()
         cls.tdir = os.path.join(cls.root, "Download", "Torrents")
         ps.TORRENTS.setup(cls.tdir)
+        ps.TORRENTS.ensure()                # start the engine now, not inside the first request
         cls.httpd = ps.Server(("127.0.0.1", 0), ps.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()

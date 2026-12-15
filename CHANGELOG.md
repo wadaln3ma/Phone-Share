@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 — 2026-12-15
+- Torrents: wait up to 20 s for aria2 to start (slow cold starts no longer fail the first request)
+- Tests: the fake aria2 runs with the test's own Python and starts before the first test (fixes macOS CI)
+
 ## 1.2.0 — 2026-12-15
 - Choose the name of every download (single files keep their extension; ZIPs get `.zip`)
 - 🚚 Move to iPhone: optionally delete files from the Android phone once they have been fully
