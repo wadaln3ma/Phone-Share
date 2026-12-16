@@ -25,6 +25,7 @@ Optional extras, auto-detected (Termux):
 
 import argparse
 import base64
+import errno
 import fnmatch
 import hashlib
 import json
@@ -50,7 +51,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -1009,7 +1010,9 @@ class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         try:
             super().handle_one_request()
-        except (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout):
+        except OSError as e:
+            if not is_disconnect(e):
+                raise
             self.close_connection = True
 
     def send_bytes(self, data, ctype, status=200, headers=None, head=False):
@@ -1562,9 +1565,25 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "name": os.path.basename(final)})
 
 
+DISCONNECT_ERRNOS = {errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN, errno.ECONNABORTED,
+                     errno.ETIMEDOUT, errno.ESHUTDOWN}
+
+
+def is_disconnect(e):
+    """The browser went away (Safari opens spare connections and drops them; iSH reports
+    that as ENOTCONN). Nothing to report."""
+    return isinstance(e, (ConnectionError, TimeoutError, socket.timeout)) or \
+        (isinstance(e, OSError) and e.errno in DISCONNECT_ERRNOS)
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        if is_disconnect(sys.exc_info()[1]):
+            return
+        super().handle_error(request, client_address)
 
 
 # =========================================================================== web assets

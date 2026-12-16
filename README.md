@@ -61,7 +61,7 @@ phone-share
 You'll see something like:
 
 ```
-  Phone Share 1.2.1
+  Phone Share 1.2.2
   📂  Sharing   /storage/emulated/0
   📱  Open      http://192.168.1.23:8080   (same Wi-Fi or hotspot)
   🔑  PIN       4827

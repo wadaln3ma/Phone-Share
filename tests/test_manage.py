@@ -219,6 +219,31 @@ class ManageTest(unittest.TestCase):
         self.assertIn(b'ED=!!""', body)
 
 
+class DisconnectTest(unittest.TestCase):
+    def test_browser_hangups_are_quiet(self):
+        import errno
+        for e in (OSError(errno.ENOTCONN, "Socket not connected"), ConnectionResetError(),
+                  BrokenPipeError(), OSError(errno.ECONNABORTED, "x"), TimeoutError()):
+            self.assertTrue(ps.is_disconnect(e), e)
+        self.assertFalse(ps.is_disconnect(OSError(errno.ENOENT, "missing")))
+        self.assertFalse(ps.is_disconnect(ValueError()))
+
+    def test_server_does_not_print_traceback_for_hangup(self):
+        import contextlib
+        import errno
+        srv = ps.Server(("127.0.0.1", 0), ps.Handler)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    raise OSError(errno.ENOTCONN, "Socket not connected")
+                except OSError:
+                    srv.handle_error(None, ("127.0.0.1", 1))
+            self.assertEqual(err.getvalue(), "")
+        finally:
+            srv.server_close()
+
+
 class MoveTrackerTest(unittest.TestCase):
     def test_merge(self):
         m = ps.MoveTracker.merge

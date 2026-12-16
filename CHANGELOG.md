@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2 — 2026-12-16
+- Works on Python 3.9 (e.g. iSH on the iPhone); CI now tests 3.9 too
+- No more tracebacks when a browser drops a connection it opened ahead of time
+  (iSH reports these as "Socket not connected")
+
 ## 1.2.1 — 2026-12-15
 - Torrents: wait up to 20 s for aria2 to start (slow cold starts no longer fail the first request)
 - Tests: the fake aria2 runs with the test's own Python and starts before the first test (fixes macOS CI)
