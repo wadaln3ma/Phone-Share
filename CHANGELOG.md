@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 — 2026-12-24
+- 📦 ZIP downloads can now resume: if Wi-Fi drops or Safari pauses, retry it in Safari's
+  downloads and it continues where it stopped instead of starting over (Range + ETag)
+- Move works across resumed ZIP downloads: files are deleted only once every byte arrived
+- Clearer terminal messages: shows where a ZIP stopped; no more misleading "could not read"
+  when it was the connection that dropped
+
 ## 1.2.3 — 2026-12-24
 - Big files (over 2–4 GB): if the fast `sendfile` copy fails partway, the download now
   carries on with a normal copy instead of failing at the same spot on every retry

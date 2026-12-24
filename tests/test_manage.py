@@ -124,6 +124,64 @@ class ManageTest(unittest.TestCase):
             ps.USE_SENDFILE = old
         self.assertEqual((r.status, body), (206, data[100:]))
 
+    # ------------------------------------------------------------ resumable ZIP
+    def zip_url(self, *paths, move=False):
+        q = [("p", x) for x in paths] + ([("move", "1")] if move else [])
+        return "/zip?" + urllib.parse.urlencode(q)
+
+    def make_season(self):
+        for i in range(1, 5):
+            self.write(f"Season 1/E0{i}.mkv", os.urandom(700_000 + i * 1000))
+        self.write("Season 1/notes.txt", "مرحبا".encode())
+
+    def test_zip_resume_matches_full_download(self):
+        self.make_season()
+        r, full = self.req("GET", self.zip_url("Season 1"))
+        etag = r.getheader("ETag")
+        self.assertEqual(r.getheader("Accept-Ranges"), "bytes")
+        self.assertEqual(len(full), int(r.getheader("Content-Length")))
+        names = zipfile.ZipFile(io.BytesIO(full)).namelist()
+        self.assertEqual(len(names), 5)
+        self.assertIsNone(zipfile.ZipFile(io.BytesIO(full)).testzip())      # CRCs valid
+        for cut in (10, 700_123, 1_400_100, len(full) - 300, len(full) - 1):
+            for clear in (False, True):                     # True = server restarted, CRCs forgotten
+                if clear:
+                    ps.CRC_CACHE.clear()
+                r, tail = self.req("GET", self.zip_url("Season 1"),
+                                   headers={"Range": f"bytes={cut}-", "If-Range": etag})
+                self.assertEqual(r.status, 206)
+                self.assertEqual(r.getheader("Content-Range"), f"bytes {cut}-{len(full) - 1}/{len(full)}")
+                self.assertEqual(full[:cut] + tail, full, (cut, clear))
+        r, mid = self.req("GET", self.zip_url("Season 1"), headers={"Range": "bytes=1000-1999"})
+        self.assertEqual(mid, full[1000:2000])
+
+    def test_zip_resume_after_change_sends_whole_zip(self):
+        self.make_season()
+        r, full = self.req("GET", self.zip_url("Season 1"))
+        etag = r.getheader("ETag")
+        self.write("Season 1/E05.mkv", b"new episode")
+        r, body = self.req("GET", self.zip_url("Season 1"), headers={"Range": "bytes=500-", "If-Range": etag})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(len(zipfile.ZipFile(io.BytesIO(body)).namelist()), 6)
+        r, _ = self.req("GET", self.zip_url("Season 1"), headers={"Range": f"bytes={10**12}-"})
+        self.assertEqual(r.status, 416)
+
+    def test_zip_move_waits_for_every_piece(self):
+        self.make_season()
+        url = self.zip_url("Season 1", move=True)
+        r, _ = self.req("HEAD", url)
+        total = int(r.getheader("Content-Length"))
+        r, a = self.req("GET", url, headers={"Range": f"bytes=0-{total // 2}"})
+        self.assertTrue(self.exists("Season 1/E01.mkv"))      # half delivered: nothing deleted
+        r, b = self.req("GET", url, headers={"Range": f"bytes={total // 2 + 1}-"})
+        self.assertIsNone(zipfile.ZipFile(io.BytesIO(a + b)).testzip())
+        self.assertFalse(self.exists("Season 1", settle=True))
+
+    def test_big_zip_layout_past_4gb(self):
+        z = ps.ZipStream([("/x/a", "a.mkv", 3 * 2**30, 0, 0o100644), ("/x/b", "b.mkv", 2 * 2**30, 0, 0o100644)])
+        self.assertEqual(z.layout[1][0], z.LOCAL_FIXED + 5 + 3 * 2**30 + z.DESC)
+        self.assertGreater(z.cd_off, 2**32)
+
     # ------------------------------------------------------------ move
     def test_move_single_file_deletes_after_full_download(self):
         self.write("Download/movie.mp4", os.urandom(5000))

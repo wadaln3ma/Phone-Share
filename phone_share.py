@@ -51,7 +51,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.2.3"
+__version__ = "1.3.0"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -322,6 +322,26 @@ class MoveTracker:
 
 
 MOVES = MoveTracker()
+
+
+class RangeCoverage:
+    """Which byte ranges of a ZIP were delivered, across resumed requests."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.seen = {}
+
+    def covered(self, key, total, a, b):
+        with self.lock:
+            r = MoveTracker.merge(self.seen.get(key, []) + ([(a, b)] if b > a else []))
+            if r == [(0, total)]:
+                self.seen.pop(key, None)
+                return True
+            self.seen[key] = r
+            return False
+
+
+ZIP_MOVES = RangeCoverage()
 
 
 def unique_path(folder, name):
@@ -861,7 +881,33 @@ def dos_datetime(ts):
             ((y - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday)
 
 
+# CRC of each file's data, remembered while streaming so a resumed ZIP (Range request)
+# doesn't have to re-read gigabytes: (path, size, mtime) -> (bytes covered, crc so far)
+CRC_CACHE = {}
+CRC_LOCK = threading.Lock()
+
+
+def parse_range(header, size):
+    """'bytes=a-b' -> (start, end) inclusive; None if absent; ValueError if unsatisfiable."""
+    if not header:
+        return None
+    unit, spec = header.split("=", 1)
+    if unit.strip() != "bytes":
+        raise ValueError
+    s, e = spec.split(",")[0].strip().split("-")
+    if s:
+        start = int(s)
+        end = min(int(e), size - 1) if e else size - 1
+    else:
+        start, end = max(0, size - int(e)), size - 1
+    if start > end or start >= size:
+        raise ValueError
+    return start, end
+
+
 class ZipStream:
+    """Byte-exact, random-access view of the ZIP, so any byte range can be produced
+    on demand: downloads resume after Wi-Fi drops instead of starting over."""
     LOCAL_FIXED = 30 + 20      # header + zip64 extra
     DESC = 24                  # zip64 data descriptor
     CENTRAL_FIXED = 46 + 28    # header + zip64 extra
@@ -869,53 +915,122 @@ class ZipStream:
 
     def __init__(self, entries):
         self.entries = [(fp, arc.encode("utf-8"), size, mt, mode) for fp, arc, size, mt, mode in entries]
+        self.layout, off = [], 0
+        for _, name, size, _, _ in self.entries:
+            data = off + self.LOCAL_FIXED + len(name)
+            self.layout.append((off, data, data + size))       # header, data, descriptor offsets
+            off = data + size + self.DESC
+        self.cd_off = off
+        self.total = off + sum(self.CENTRAL_FIXED + len(e[1]) for e in self.entries) + self.END
+        self.read_errors = set()
 
     def total_size(self):
-        n = self.END
-        for _, name, size, _, _ in self.entries:
-            n += self.LOCAL_FIXED + self.CENTRAL_FIXED + 2 * len(name) + size + self.DESC
-        return n
+        return self.total
 
-    def write_to(self, write):
-        offset, central = 0, []
-        for fp, name, size, mtime, mode in self.entries:
-            t, d = dos_datetime(mtime)
-            write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 45, 0x0808, 0, t, d, 0,
-                              0xFFFFFFFF, 0xFFFFFFFF, len(name), 20)
-                  + name + struct.pack("<HHQQ", 1, 16, 0, 0))
-            crc, left = 0, size
-            try:
-                with open(fp, "rb") as f:
-                    while left > 0:
-                        buf = f.read(min(CHUNK, left))
-                        if not buf:
-                            break
-                        crc = zlib.crc32(buf, crc)
-                        write(buf)
-                        left -= len(buf)
-            except OSError as e:
+    def etag(self):
+        h = hashlib.md5()
+        for fp, name, size, mt, mode in self.entries:
+            h.update(f"{fp}\0{size}\0{mt!r}\0".encode("utf-8", "surrogateescape"))
+        return f'"z{h.hexdigest()[:20]}-{self.total:x}"'
+
+    # ---- file data (zero-padded if a file shrank or can't be read, so sizes stay exact)
+    def _data(self, i, start, n):
+        fp = self.entries[i][0]
+        try:
+            with open(fp, "rb") as f:
+                f.seek(start)
+                while n > 0:
+                    buf = f.read(min(CHUNK, n))
+                    if not buf:
+                        break
+                    n -= len(buf)
+                    yield buf
+        except OSError as e:
+            if fp not in self.read_errors:
+                self.read_errors.add(fp)
                 emit(f"  ! could not read {fp}: {e}")
-            while left > 0:      # file shrank / unreadable: pad so the size stays exact
-                pad = b"\0" * min(CHUNK, left)
-                crc = zlib.crc32(pad, crc)
-                write(pad)
-                left -= len(pad)
-            write(struct.pack("<IIQQ", 0x08074B50, crc, size, size))
-            central.append((name, t, d, crc, size, offset, mode))
-            offset += self.LOCAL_FIXED + len(name) + size + self.DESC
+        while n > 0:
+            pad = b"\0" * min(CHUNK, n)
+            n -= len(pad)
+            yield pad
 
+    def _key(self, i):
+        fp, _, size, mt, _ = self.entries[i]
+        return fp, size, mt
+
+    def _remember(self, i, upto, crc):
+        key = self._key(i)
+        with CRC_LOCK:
+            if CRC_CACHE.get(key, (-1, 0))[0] < upto:
+                CRC_CACHE[key] = (upto, crc)
+
+    def _crc_upto(self, i, upto):
+        with CRC_LOCK:
+            k, crc = CRC_CACHE.get(self._key(i), (0, 0))
+        if k > upto:
+            k, crc = 0, 0
+        for buf in self._data(i, k, upto - k):
+            crc = zlib.crc32(buf, crc)
+            k += len(buf)
+            self._remember(i, k, crc)
+        return crc
+
+    # ---- headers
+    def _local(self, i):
+        _, name, size, mtime, _ = self.entries[i]
+        t, d = dos_datetime(mtime)
+        return (struct.pack("<IHHHHHIIIHH", 0x04034B50, 45, 0x0808, 0, t, d, 0,
+                            0xFFFFFFFF, 0xFFFFFFFF, len(name), 20)
+                + name + struct.pack("<HHQQ", 1, 16, 0, 0))
+
+    def _central(self):
         cd = bytearray()
-        for name, t, d, crc, size, off, mode in central:
+        for i, (_, name, size, mtime, mode) in enumerate(self.entries):
+            t, d = dos_datetime(mtime)
+            crc = self._crc_upto(i, size)
             cd += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, (3 << 8) | 45, 45, 0x0808, 0,
                               t, d, crc, 0xFFFFFFFF, 0xFFFFFFFF, len(name), 28, 0, 0, 0,
                               ((mode or 0o100644) & 0xFFFF) << 16, 0xFFFFFFFF)
-            cd += name + struct.pack("<HHQQQ", 1, 24, size, size, off)
-        n, cd_size = len(central), len(cd)
-        cd += struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, n, n, cd_size, offset)
-        cd += struct.pack("<IIQI", 0x07064B50, 0, offset + cd_size, 1)
+            cd += name + struct.pack("<HHQQQ", 1, 24, size, size, self.layout[i][0])
+        n, cd_size = len(self.entries), len(cd)
+        cd += struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, n, n, cd_size, self.cd_off)
+        cd += struct.pack("<IIQI", 0x07064B50, 0, self.cd_off + cd_size, 1)
         cd += struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, min(n, 0xFFFF), min(n, 0xFFFF),
                           0xFFFFFFFF, 0xFFFFFFFF, 0)
-        write(bytes(cd))
+        return bytes(cd)
+
+    # ---- output
+    def write_to(self, write):
+        self.write_range(write, 0, self.total - 1)
+
+    def write_range(self, write, first, last):
+        stop = last + 1
+
+        def part(blob, at):                       # the slice of blob (placed at offset `at`) in range
+            a, b = max(first, at), min(stop, at + len(blob))
+            if a < b:
+                write(blob[a - at:b - at])
+
+        for i, (_, name, size, _, _) in enumerate(self.entries):
+            hdr, data, desc = self.layout[i]
+            if hdr >= stop:
+                return
+            if desc + self.DESC <= first:
+                continue
+            if data > first:
+                part(self._local(i), hdr)
+            if size and data < stop and desc > first:
+                s, e = max(first, data) - data, min(stop, desc) - data
+                crc = self._crc_upto(i, s)
+                for buf in self._data(i, s, e - s):
+                    crc = zlib.crc32(buf, crc)
+                    s += len(buf)
+                    self._remember(i, s, crc)
+                    write(buf)
+            if desc + self.DESC > first and desc < stop:
+                part(struct.pack("<IIQQ", 0x08074B50, self._crc_upto(i, size), size, size), desc)
+        if stop > self.cd_off:
+            part(self._central(), self.cd_off)
 
 
 def walk_files(top):
@@ -1120,7 +1235,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/thumb/"):
             return self.serve_thumb(safe_path(urllib.parse.unquote(path[7:])), head)
         if path == "/zip":
-            return self.serve_zip(q.get("p", []), head, q.get("name", [""])[0])
+            return self.serve_zip(q.get("p", []), head, q.get("name", [""])[0],
+                                  move="move" in q and CFG.edit)
         self.send_plain(404, "Not found")
 
     def do_POST(self):
@@ -1417,32 +1533,60 @@ class Handler(BaseHTTPRequestHandler):
         zipname = download_name(name, ".zip") or zipname
 
         z = ZipStream(entries)
-        total = z.total_size()
-        self.send_response(200)
+        total, etag = z.total_size(), z.etag()
+        first, last, status = 0, total - 1, 200
+        rng = self.headers.get("Range")
+        if rng and self.headers.get("If-Range") not in (None, etag):
+            rng = None                                   # selection changed: send it whole
+        try:
+            r = parse_range(rng, total)
+        except ValueError:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{total}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if r:
+            first, last, status = r[0], r[1], 206
+        length = last - first + 1
+
+        self.send_response(status)
         self.send_header("Content-Type", "application/zip")
-        self.send_header("Content-Length", str(total))
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{total}")
         self.send_header("Content-Disposition", disposition("attachment", zipname))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if head:
             return
-        self.note(f"🗜  {zipname}: {len(entries)} files, {human(total)}")
-        tid, t0, ok = TRANSFERS.start(zipname, total), time.time(), False
+        self.note(f"🗜  {zipname}: {len(entries)} files, {human(total)}" if first == 0
+                  else f"⏯  resuming {zipname} at {human(first)} of {human(total)}")
+        tid, t0, ok, sent = TRANSFERS.start(zipname, length), time.time(), False, [0]
 
         def write(b):
             self.wfile.write(b)
+            sent[0] += len(b)
             TRANSFERS.add(tid, len(b))
 
         try:
-            z.write_to(write)
+            z.write_range(write, first, last)
             ok = True
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+        except OSError as e:
             self.close_connection = True
+            if not is_disconnect(e):
+                self.note(f"✖  {zipname}: {e}")
         finally:
             TRANSFERS.end(tid, ok)
         dt = max(time.time() - t0, 0.001)
-        self.note(f"✔  {zipname} done in {dt:.0f}s ({human(total / dt)}/s)" if ok else f"✖  {zipname} cancelled")
-        if ok and move:
+        if not ok:
+            self.note(f"✖  {zipname} stopped at {human(first + sent[0])} of {human(total)}"
+                      " (Safari can resume it)")
+        elif last == total - 1:
+            self.note(f"✔  {zipname} done in {dt:.0f}s ({human(sent[0] / dt)}/s)")
+        if move and ZIP_MOVES.covered(etag, total, first, first + sent[0]):
             n = self.delete_sent(entries, targets)
             self.note(f"🚚  moved {n} file{'s' if n != 1 else ''} (deleted from this phone)")
 
@@ -2092,9 +2236,8 @@ async function download(list){
   const r=await sheet({title:one?'Download file':'Download as ZIP',value:stem,ext,button:'Download',move:ED});
   if(!r)return;
   if(one)location.href=rawUrl(list[0].rel,1)+'&name='+encodeURIComponent(r.name)+(r.move?'&move=1':'');
-  else{const f=$('#zipForm');f.innerHTML='';
-    const add=(k,v)=>{const i=document.createElement('input');i.type='hidden';i.name=k;i.value=v;f.appendChild(i)};
-    list.forEach(x=>add('p',x.rel));add('name',r.name);if(r.move)add('move','1');f.submit()}
+  else{const q=new URLSearchParams();list.forEach(x=>q.append('p',x.rel));q.append('name',r.name);
+    if(r.move)q.append('move','1');location.href='/zip?'+q}   /* a link (not a form) so Safari can resume it */
   toast(r.move?'Confirm the download in Safari · it leaves the Android phone once fully downloaded'
     :one?'Confirm the download in Safari':'Preparing ZIP… confirm the download in Safari',r.move?5000:2600);
   if(r.move){if(S.selecting)setSelecting(false);watchMove(list.map(x=>x.rel))}

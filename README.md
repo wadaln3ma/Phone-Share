@@ -61,7 +61,7 @@ phone-share
 You'll see something like:
 
 ```
-  Phone Share 1.2.3
+  Phone Share 1.3.0
   📂  Sharing   /storage/emulated/0
   📱  Open      http://192.168.1.23:8080   (same Wi-Fi or hotspot)
   🔑  PIN       4827
@@ -142,6 +142,7 @@ ZIPs, the Photos timeline and direct links).
 
 ## 🚚 Download, move, rename, delete
 
+- **Resumable**: single files *and* ZIPs resume after a Wi-Fi drop — tap retry in Safari's downloads.
 - **Choose the name**: every download asks for a name first. One file keeps its own
   extension; several files or a folder come as one `.zip`.
 - **Move instead of copy**: tick it in the download box and the files are deleted from the
