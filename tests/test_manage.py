@@ -96,6 +96,34 @@ class ManageTest(unittest.TestCase):
         r, _ = self.post("/zip", [("p", "A"), ("p", "B")])
         self.assertIn("2-files.zip", r.getheader("Content-Disposition"))     # default unchanged
 
+    def test_download_survives_sendfile_failing_midway(self):
+        import errno
+        import socket
+        data = os.urandom(3 * 1024 * 1024 + 123)
+        self.write("big.mkv", data)
+        real = socket.socket.sendfile
+
+        def flaky(sock, f, offset=0, count=None):     # like 32-bit systems past 2/4 GB
+            if offset >= 1024 * 1024:
+                raise OSError(errno.EOVERFLOW, "Value too large")
+            return real(sock, f, offset, min(count, 1024 * 1024 - offset))
+        socket.socket.sendfile = flaky
+        try:
+            r, body = self.req("GET", "/raw/big.mkv?dl=1")
+        finally:
+            socket.socket.sendfile = real
+        self.assertEqual((r.status, body), (200, data))
+
+    def test_download_without_sendfile(self):
+        data = os.urandom(2 * 1024 * 1024 + 7)
+        self.write("v.mp4", data)
+        old, ps.USE_SENDFILE = ps.USE_SENDFILE, False
+        try:
+            r, body = self.req("GET", "/raw/v.mp4?dl=1", headers={"Range": "bytes=100-"})
+        finally:
+            ps.USE_SENDFILE = old
+        self.assertEqual((r.status, body), (206, data[100:]))
+
     # ------------------------------------------------------------ move
     def test_move_single_file_deletes_after_full_download(self):
         self.write("Download/movie.mp4", os.urandom(5000))

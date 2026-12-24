@@ -51,7 +51,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -1330,17 +1330,35 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with open(full, "rb") as f:
                 left = length
-                while left > 0:                          # kernel-level copy in 8 MB steps
-                    n = self.connection.sendfile(f, pos, min(8 * CHUNK, left)) or 0
-                    if n <= 0:
-                        break
+                fast = USE_SENDFILE
+                while left > 0:
+                    if fast:                             # kernel-level copy in 8 MB steps
+                        try:
+                            n = self.connection.sendfile(f, pos, min(8 * CHUNK, left)) or 0
+                        except OSError as e:
+                            if is_disconnect(e):
+                                raise
+                            n = 0
+                            self.note(f"  (sendfile stopped at {human(pos)}: {e}; continuing without it)")
+                        if n <= 0:                       # some systems (e.g. 32-bit iSH) can't go
+                            fast = False                 # past 2/4 GB with sendfile: plain copy
+                            continue
+                    else:
+                        f.seek(pos)
+                        data = f.read(min(CHUNK, left))
+                        if not data:
+                            break                        # file got shorter while sending
+                        self.wfile.write(data)
+                        n = len(data)
                     pos += n
                     left -= n
                     if tid:
                         TRANSFERS.add(tid, n)
             ok = left == 0
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+        except OSError as e:
             self.close_connection = True
+            if not is_disconnect(e):
+                self.note(f"✖  {name}: {e}")
         finally:
             if tid:
                 TRANSFERS.end(tid, ok)
@@ -1564,6 +1582,9 @@ class Handler(BaseHTTPRequestHandler):
         self.note(f"⬆  {rel_of(final)}  ({human(length)})")
         self.send_json({"ok": True, "name": os.path.basename(final)})
 
+
+# sendfile is fast but some emulated/32-bit systems (iSH) handle large offsets badly
+USE_SENDFILE = hasattr(os, "sendfile") and sys.maxsize > 2 ** 32 and not os.path.exists("/proc/ish")
 
 DISCONNECT_ERRNOS = {errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN, errno.ECONNABORTED,
                      errno.ETIMEDOUT, errno.ESHUTDOWN}

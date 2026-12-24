@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.3 — 2026-12-24
+- Big files (over 2–4 GB): if the fast `sendfile` copy fails partway, the download now
+  carries on with a normal copy instead of failing at the same spot on every retry
+- `sendfile` is skipped on 32-bit systems and iSH, where large offsets break it
+- Unexpected send errors are shown in the terminal instead of being reported as "interrupted"
+
 ## 1.2.2 — 2026-12-16
 - Works on Python 3.9 (e.g. iSH on the iPhone); CI now tests 3.9 too
 - No more tracebacks when a browser drops a connection it opened ahead of time
