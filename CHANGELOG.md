@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0 — 2026-12-28
+- 📱 iSH mode: run Phone Share on the iPhone itself (iSH app) and download torrents straight
+  into a Files app folder
+  - keeps iSH running in the background automatically (location trick; `--no-keepalive` to turn off)
+  - detects Files app folders (`mount -t ios`): finished torrents show "Saved in the Files app",
+    no "Save to iPhone" step
+  - install hints use `apk add …` on iSH
+- The web app names the right device in messages (Android phone, iPhone, Mac or computer)
+
 ## 1.3.0 — 2026-12-24
 - 📦 ZIP downloads can now resume: if Wi-Fi drops or Safari pauses, retry it in Safari's
   downloads and it continues where it stopped instead of starting over (Range + ETag)

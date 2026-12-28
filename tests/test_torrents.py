@@ -87,6 +87,14 @@ class TorrentTest(unittest.TestCase):
         r, _ = self.req("POST", "/api/torrents/add", "uri=magnet:?xt=x", FORM, auth=False)
         self.assertEqual(r.status, 401)
 
+    def test_api_says_whether_downloads_land_in_files_app(self):
+        self.assertIs(self.items()["inFiles"], False)
+        ps.TORRENTS.in_files = True
+        try:
+            self.assertIs(self.items()["inFiles"], True)
+        finally:
+            ps.TORRENTS.in_files = False
+
     def test_page_shows_torrent_button(self):
         _, body = self.req("GET", "/")
         self.assertIn(b'TOR=!!"1"', body)
@@ -220,6 +228,40 @@ class RealAria2Test(unittest.TestCase):
             t.stop()
             ps.CACHE, ps.ARIA2C, ps.CFG.root = old_cache, old_bin, old_root
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class IshTest(unittest.TestCase):
+    def test_files_app_folders_are_detected(self):
+        tmp = tempfile.mkdtemp()
+        dl = os.path.join(tmp, "dl")
+        os.makedirs(os.path.join(dl, "Torrents"))
+        table = os.path.join(tmp, "mounts")
+        with open(table, "w") as f:
+            f.write("proc /proc proc rw 0 0\n"
+                    "/private/var/mobile/Containers/Shared/AppGroup/X/roots/default/data / fake rw 0 0\n"
+                    f"/private/var/mobile/Library/Mobile\\040Documents {dl} ios rw 0 0\n")
+        real = ps.ios_mounts
+        ps.ios_mounts = lambda table=table: real(table)
+        try:
+            self.assertEqual(real(table), [dl])
+            self.assertTrue(ps.in_files_app(os.path.join(dl, "Torrents")))
+            self.assertTrue(ps.in_files_app(dl))
+            self.assertFalse(ps.in_files_app(tmp))
+            self.assertFalse(ps.in_files_app(dl + "x"))
+        finally:
+            ps.ios_mounts = real
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(real("/nonexistent/mounts"), [])
+
+    def test_install_hints(self):
+        old = ps.ISH
+        try:
+            ps.ISH = True
+            self.assertEqual(ps.install_hint("python-pillow", "py3-pillow"), "apk add py3-pillow")
+            ps.ISH = False
+            self.assertEqual(ps.install_hint("python-pillow", "py3-pillow"), "pkg install python-pillow")
+        finally:
+            ps.ISH = old
 
 
 class TorrentsOffTest(unittest.TestCase):

@@ -51,7 +51,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -622,6 +622,43 @@ def remux_status(full):
 # saves the finished file (or a ZIP of the folder) with a normal Safari download.
 
 ARIA2C = shutil.which("aria2c")
+ISH = os.path.exists("/proc/ish")          # iSH: Linux running inside an iPhone/iPad app
+
+
+def device_name():
+    """How the web app refers to the machine Phone Share runs on."""
+    if ISH:
+        return "the iPhone"
+    if "com.termux" in os.environ.get("PREFIX", "") or os.path.isdir("/data/data/com.termux"):
+        return "the Android phone"
+    return "the Mac" if sys.platform == "darwin" else "the computer"
+
+
+def install_hint(termux_pkg, alpine_pkg):
+    return f"apk add {alpine_pkg}" if ISH else f"pkg install {termux_pkg}"
+
+
+def ios_mounts(table="/proc/mounts"):
+    """Folders linked from the iPhone's Files app inside iSH (made with: mount -t ios . DIR)."""
+    out = []
+    try:
+        with open(table) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2].startswith("ios"):
+                    out.append(parts[1])
+    except OSError:
+        pass
+    return out
+
+
+def in_files_app(path):
+    p = os.path.realpath(path)
+    for m in ios_mounts():
+        m = os.path.realpath(m)
+        if p == m or p.startswith(m.rstrip("/") + "/"):
+            return True
+    return False
 TORRENT_FILE_LIMIT = 10 * 1024 * 1024
 STATUS_KEYS = ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "uploadSpeed",
                "connections", "numSeeders", "dir", "files", "bittorrent", "errorMessage",
@@ -637,6 +674,7 @@ class Torrents:
 
     def __init__(self):
         self.enabled = False
+        self.in_files = False
         self.dir = ""
         self.seed = False
         self.proc = None
@@ -650,13 +688,14 @@ class Torrents:
     def setup(self, folder, seed=False):
         self.dir, self.seed = folder, seed
         self.enabled = bool(ARIA2C)
+        self.in_files = ISH and in_files_app(folder)   # iSH: already on the iPhone, no "Save" needed
         if self.enabled:
             threading.Thread(target=self.watch, daemon=True).start()
 
     # ---- process
     def ensure(self):
         if not self.enabled:
-            raise TorrentError("aria2 is not installed in Termux (pkg install aria2).")
+            raise TorrentError(f"aria2 is not installed ({install_hint('aria2', 'aria2')}).")
         with self.lock:
             if self.proc and self.proc.poll() is None:
                 return
@@ -1212,6 +1251,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             page = (APP_HTML.replace("__TOKEN__", CFG.token if CFG.pin else "")
                     .replace("__RO__", "1" if CFG.read_only else "")
+                    .replace("__DEV__", device_name())
                     .replace("__ED__", "1" if CFG.edit and not CFG.read_only else "")
                     .replace("__VER__", __version__)
                     .replace("__TOR__", "1" if TORRENTS.enabled and not CFG.read_only else ""))
@@ -1284,7 +1324,7 @@ class Handler(BaseHTTPRequestHandler):
         if CFG.read_only:
             return "Torrents are off in read-only mode."
         if not TORRENTS.enabled:
-            return "Install aria2 in Termux to download torrents:  pkg install aria2"
+            return "Install aria2 to download torrents:  " + install_hint("aria2", "aria2")
         return ""
 
     def torrent_do(self, fn):
@@ -1307,7 +1347,8 @@ class Handler(BaseHTTPRequestHandler):
             items = TORRENTS.list()
         except (TorrentError, OSError, ValueError) as e:
             return self.send_json({"enabled": True, "error": str(e), "items": []})
-        self.send_json({"enabled": True, "items": items, "folder": share_rel(TORRENTS.dir)})
+        self.send_json({"enabled": True, "items": items, "folder": share_rel(TORRENTS.dir),
+                        "inFiles": TORRENTS.in_files})
 
     def torrent_file(self):
         try:
@@ -1364,7 +1405,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"state": "error", "reason": "File not found"}, 404)
         if not (FFMPEG and FFPROBE):
             return self.send_json({"state": "error", "reason": "ffmpeg is not installed in Termux "
-                                                               "(pkg install ffmpeg)."})
+                                                               f"({install_hint('ffmpeg', 'ffmpeg')})."})
         status, _ = remux_status(full)
         self.send_json(status)
 
@@ -2072,13 +2113,13 @@ padding:10px 16px;border-radius:14px;opacity:0;transition:opacity .2s;pointer-ev
 <div id="sheet" hidden><div class="sh">
   <div class="shT" id="shTitle"></div>
   <div class="shN"><input id="shName" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done"><span id="shExt"></span></div>
-  <label class="tg" id="shMoveRow"><input type="checkbox" id="shMove"><span>Move instead of copy<small>Deletes it from the Android phone once it has fully downloaded to the iPhone</small></span></label>
+  <label class="tg" id="shMoveRow"><input type="checkbox" id="shMove"><span>Move instead of copy<small>Deletes it from __DEV__ once it has fully downloaded to the iPhone</small></span></label>
   <div class="shB"><button id="shCancel">Cancel</button><button id="shGo" class="primary"></button></div>
 </div></div>
 <input id="fileIn" type="file" multiple hidden>
 <div id="toast"></div>
 <script>
-const TOKEN="__TOKEN__",READONLY=!!"__RO__",TOR=!!"__TOR__",ED=!!"__ED__";
+const DEV="__DEV__",TOKEN="__TOKEN__",READONLY=!!"__RO__",TOR=!!"__TOR__",ED=!!"__ED__";
 const $=s=>document.querySelector(s);
 const store={get(k,d){try{const v=localStorage.getItem(k);return v===null?d:v}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 const S={canUp:!READONLY,path:'',mode:'files',items:[],view:store.get('view','grid'),sort:store.get('sort','name'),q:'',selecting:false,sel:new Set()};
@@ -2238,7 +2279,7 @@ async function download(list){
   if(one)location.href=rawUrl(list[0].rel,1)+'&name='+encodeURIComponent(r.name)+(r.move?'&move=1':'');
   else{const q=new URLSearchParams();list.forEach(x=>q.append('p',x.rel));q.append('name',r.name);
     if(r.move)q.append('move','1');location.href='/zip?'+q}   /* a link (not a form) so Safari can resume it */
-  toast(r.move?'Confirm the download in Safari · it leaves the Android phone once fully downloaded'
+  toast(r.move?'Confirm the download in Safari · it leaves '+DEV+' once fully downloaded'
     :one?'Confirm the download in Safari':'Preparing ZIP… confirm the download in Safari',r.move?5000:2600);
   if(r.move){if(S.selecting)setSelecting(false);watchMove(list.map(x=>x.rel))}
 }
@@ -2256,7 +2297,7 @@ function watchMove(rels){
   mv=setInterval(async()=>{
     if(Date.now()-t0>30*60e3){clearInterval(mv);return}
     try{for(const r of[...left])if(await gone(r))left.delete(r)}catch(e){return}
-    if(left.size)return;clearInterval(mv);toast('✓ Moved to iPhone · removed from the Android phone',3500);
+    if(left.size)return;clearInterval(mv);toast('✓ Moved to iPhone · removed from '+DEV,3500);
     if(T.open)return;
     const here=S.path;if(rels.some(r=>r&&r!=='.'&&(here===r||here.startsWith(r+'/'))))go(parentOf(rels[0]));else load(here,S.mode)},4000)}
 async function renameItem(rel,name,isDir){
@@ -2265,7 +2306,7 @@ async function renameItem(rel,name,isDir){
   if(!r||r.name===name)return null;
   const j=await post('/api/rename',{p:rel,name:r.name});if(j)toast('✓ Renamed');return j}
 async function deleteItems(rels,label){
-  if(!confirm(`Delete ${label} from the Android phone?\n\nThis can't be undone.`))return false;
+  if(!confirm(`Delete ${label} from ${DEV}?\n\nThis can't be undone.`))return false;
   const j=await post('/api/delete',{p:rels});if(!j)return false;
   toast(j.failed&&j.failed.length?`Deleted ${j.deleted}, ${j.failed.length} couldn't be deleted`:'🗑 Deleted',3000);return true}
 const selected=()=>S.items.filter(it=>S.sel.has(relOf(it)));
@@ -2402,7 +2443,7 @@ async function pollTor(){
 document.addEventListener('visibilitychange',()=>{if(T.open&&!document.hidden)pollTor()});
 const fmtEta=s=>s<60?s+'s left':s<3600?Math.round(s/60)+' min left':(s/3600).toFixed(1)+' h left';
 const plural=(n,w)=>n+' '+w+(n===1?'':'s');
-function torCard(t){
+function torCard(t,inFiles){
   const pct=t.size?Math.floor(t.done*1000/t.size)/10:0,fin=t.state==='done'||t.state==='seeding';let sub,cls='',b='';
   if(t.state==='gone')return `<div class="tcard ok" data-id="${esc(t.id)}"><div class="tname">${esc(t.name)}</div><div class="prog"><div style="width:100%"></div></div><div class="tsub">✓ Moved to the iPhone · ${human(t.size)}</div><div class="tact"><button class="ghost" data-t="clear">Clear</button></div></div>`;
   if(fin){cls='ok';sub='✓ Done · '+human(t.size)+(t.state==='seeding'?` · seeding ↑ ${human(t.up)}/s`:'')}
@@ -2411,19 +2452,21 @@ function torCard(t){
   else if(t.state==='paused')sub=`Paused · ${pct}% of ${human(t.size)}`;
   else if(t.state==='waiting')sub=`Queued · ${pct}% of ${human(t.size)}`;
   else sub=`${pct}% · ${human(t.done)} of ${human(t.size)} · ↓ ${human(t.down)}/s · `+(t.peers?plural(t.peers,'peer'):'looking for peers…')+(t.eta!=null?' · '+fmtEta(t.eta):'');
-  if(fin&&t.rel)b+='<button class="primary" data-t="save">⬇︎ Save to iPhone</button><button data-t="open">Open</button>';
+  if(fin&&inFiles){sub='✓ Saved in the Files app · '+human(t.size)+(t.state==='seeding'?` · seeding ↑ ${human(t.up)}/s`:'');
+    if(t.rel)b+='<button data-t="open">Open</button>'}
+  else if(fin&&t.rel)b+='<button class="primary" data-t="save">⬇︎ Save to iPhone</button><button data-t="open">Open</button>';
   if(!fin&&t.state!=='error')b+=t.state==='paused'?'<button data-t="resume">▶ Resume</button>':'<button data-t="pause">⏸ Pause</button>';
   if(fin)b+='<button class="ghost" data-t="clear">Clear</button>';
   b+=`<button data-t="delete" style="color:var(--bad)">${fin?'🗑 Delete':'✕ Cancel'}</button>`;
   return `<div class="tcard ${cls}" data-id="${esc(t.id)}"><div class="tname">${t.dir?'📁 ':''}${esc(t.name)}</div><div class="prog"><div style="width:${fin?100:pct}%"></div></div><div class="tsub">${sub}</div><div class="tact">${b}</div></div>`}
 function renderTor(d){
-  T.items=d.items||[];$('#tAdd').disabled=$('#tFileBtn').disabled=!d.enabled;let h='';
+  T.items=d.items||[];T.inFiles=!!d.inFiles;$('#tAdd').disabled=$('#tFileBtn').disabled=!d.enabled;let h='';
   if(!d.enabled)h=`<div class="empty"><div>🧲</div>${esc(d.reason||'Torrents are off')}</div>`;
   else{
     if(d.error)h+=`<div class="tnote" style="color:var(--bad)">${esc(d.error)}</div>`;
-    if(!T.items.length&&!d.error)h+='<div class="empty"><div>🧲</div>No torrents yet.<br><br><small>Paste a magnet link above, or tap 📄 to add a .torrent file.<br>The Android phone downloads it, then tap <b>Save to iPhone</b>.</small></div>';
-    for(const t of T.items)h+=torCard(t);
-    if(d.folder)h+=`<div class="tnote">Downloads are kept on the Android phone in <a href="${hashFor(d.folder,'files')}">${esc(d.folder)}</a></div>`}
+    if(!T.items.length&&!d.error)h+='<div class="empty"><div>🧲</div>No torrents yet.<br><br><small>Paste a magnet link above, or tap 📄 to add a .torrent file.<br>'+(d.inFiles?'Finished downloads appear straight in the Files app.':'The phone downloads it, then tap <b>Save to iPhone</b>.')+'</small></div>';
+    for(const t of T.items)h+=torCard(t,d.inFiles);
+    if(d.folder)h+=`<div class="tnote">${d.inFiles?'Saved in the Files app folder':'Downloads are kept on '+DEV+' in'} <a href="${hashFor(d.folder,'files')}">${esc(d.folder)}</a></div>`}
   $('#tList').innerHTML=h}
 async function torPost(url,data){
   try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)});
@@ -2442,7 +2485,7 @@ $('#tList').addEventListener('click',async e=>{const b=e.target.closest('[data-t
   if(a==='save'){download([{rel:t.rel,name:t.name,dir:t.dir}]);return}
   if(a==='open'){go(t.dir?t.rel:t.rel.split('/').slice(0,-1).join('/'));return}
   if(a==='delete'&&!confirm(t.state==='done'||t.state==='seeding'
-      ?`Delete “${t.name}” from the Android phone?\n\nSave it to your iPhone first if you want to keep it.`
+      ?`Delete “${t.name}” from ${DEV}?`+(T.inFiles?'':'\n\nSave it to your iPhone first if you want to keep it.')
       :`Cancel “${t.name}” and delete what was downloaded so far?`))return;
   b.disabled=true;if(await torPost('/api/torrents/act',{id,act:a})&&a==='delete')toast('Deleted');pollTor()});
 
@@ -2483,6 +2526,8 @@ def main(argv=None):
     ap.add_argument("--read-only", action="store_true", help="disable uploads")
     ap.add_argument("--hidden", action="store_true", help="show hidden (dot) files")
     ap.add_argument("--no-wakelock", action="store_true", help="don't hold a Termux wake lock")
+    ap.add_argument("--no-keepalive", action="store_true",
+                    help="iSH: don't keep running in the background (location trick)")
     ap.add_argument("--no-edit", action="store_true", help="no renaming, deleting or moving from the web app")
     ap.add_argument("--torrent-dir", help="where torrents are saved (default: Download/Torrents in the shared folder)")
     ap.add_argument("--seed", action="store_true", help="keep seeding finished torrents up to ratio 1.0")
@@ -2548,14 +2593,19 @@ def main(argv=None):
     print(f"  ✏️   Editing   {'on (rename, delete, move)' if CFG.edit else 'off'}")
     if TORRENTS.enabled:
         print(f"  🧲  Torrents  on, saving to {tdir}")
-        if share_rel(tdir) is None:
+        if TORRENTS.in_files:
+            print("      ✓  that's a Files app folder: finished torrents are already on the iPhone")
+        elif ISH:
+            print("      💡  to save straight into the Files app:  mkdir -p /mnt/dl && mount -t ios . /mnt/dl")
+            print("          then start with  --torrent-dir /mnt/dl")
+        if share_rel(tdir) is None and not TORRENTS.in_files:
             print("      ⚠️  that folder is outside the shared folder, so it can't be saved to the iPhone")
     if not HAVE_PIL:
-        print("  💡  pkg install python-pillow   for fast photo thumbnails")
+        print(f"  💡  {install_hint('python-pillow', 'py3-pillow'):26}  for fast photo thumbnails")
     if not (FFMPEG and FFPROBE):
-        print("  💡  pkg install ffmpeg          for video thumbnails and MKV playback in Safari")
+        print(f"  💡  {install_hint('ffmpeg', 'ffmpeg'):26}  for video thumbnails and MKV playback in Safari")
     if not (TORRENTS.enabled or args.no_torrents or args.read_only):
-        print("  💡  pkg install aria2           to download torrents from the iPhone")
+        print(f"  💡  {install_hint('aria2', 'aria2'):26}  to download torrents")
     qr = shutil.which("qrencode")
     if qr:
         target = url + (f"/?pin={CFG.pin}" if CFG.pin else "/")
@@ -2568,6 +2618,16 @@ def main(argv=None):
     wakelock = not args.no_wakelock and shutil.which("termux-wake-lock")
     if wakelock:
         subprocess.run(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    keepalive = None
+    if ISH and not args.no_keepalive and os.path.exists("/dev/location"):
+        # iOS pauses apps in the background; reading the location keeps iSH running
+        try:
+            keepalive = subprocess.Popen(["cat", "/dev/location"], stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            print("  📍  Keeping iSH running in the background (allow location if iOS asks;"
+                  " --no-keepalive to turn off)\n")
+        except OSError:
+            keepalive = None
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -2575,6 +2635,8 @@ def main(argv=None):
     finally:
         httpd.server_close()
         TORRENTS.stop()
+        if keepalive:
+            keepalive.terminate()
         if wakelock and shutil.which("termux-wake-unlock"):
             subprocess.run(["termux-wake-unlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t = TRANSFERS

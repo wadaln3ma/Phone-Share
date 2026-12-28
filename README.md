@@ -61,7 +61,7 @@ phone-share
 You'll see something like:
 
 ```
-  Phone Share 1.3.0
+  Phone Share 1.4.0
   📂  Sharing   /storage/emulated/0
   📱  Open      http://192.168.1.23:8080   (same Wi-Fi or hotspot)
   🔑  PIN       4827
@@ -178,6 +178,22 @@ while the iPhone is the remote:
 Unfinished torrents resume after a restart. By default seeding stops as soon as a download
 finishes, to save battery and data; use `--seed` to give back up to ratio 1.0.
 Only download what you have the right to.
+
+## 📱 Torrents on the iPhone itself (iSH)
+
+[iSH](https://ish.app) runs a small Linux on the iPhone, and Phone Share works inside it:
+
+```sh
+apk add python3 py3-pip aria2
+pip install phone-share
+mkdir -p /mnt/dl && mount -t ios . /mnt/dl     # pick a folder in the Files app
+phone-share /mnt/dl --torrent-dir /mnt/dl --no-pin
+```
+
+Open `http://127.0.0.1:8080` in Safari and tap 🧲. Finished torrents land straight in the
+Files folder you picked. Phone Share keeps iSH running in the background on its own (allow
+location access when iOS asks — that's what keeps it awake; it costs some battery).
+iSH is slower than a real phone or computer, so expect a few MB/s.
 
 ## 🔒 Security notes
 
