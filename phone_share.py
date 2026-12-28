@@ -51,7 +51,7 @@ from email.utils import formatdate
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 try:
     from PIL import Image, ImageOps  # optional
@@ -688,7 +688,9 @@ class Torrents:
     def setup(self, folder, seed=False):
         self.dir, self.seed = folder, seed
         self.enabled = bool(ARIA2C)
-        self.in_files = ISH and in_files_app(folder)   # iSH: already on the iPhone, no "Save" needed
+        # iSH: everything is already on the iPhone (a mounted Files folder, or iSH's own storage,
+        # which the Files app shows under Browse → iSH), so no "Save to iPhone" step is needed
+        self.in_files = ISH
         if self.enabled:
             threading.Thread(target=self.watch, daemon=True).start()
 
@@ -2466,7 +2468,7 @@ function renderTor(d){
     if(d.error)h+=`<div class="tnote" style="color:var(--bad)">${esc(d.error)}</div>`;
     if(!T.items.length&&!d.error)h+='<div class="empty"><div>🧲</div>No torrents yet.<br><br><small>Paste a magnet link above, or tap 📄 to add a .torrent file.<br>'+(d.inFiles?'Finished downloads appear straight in the Files app.':'The phone downloads it, then tap <b>Save to iPhone</b>.')+'</small></div>';
     for(const t of T.items)h+=torCard(t,d.inFiles);
-    if(d.folder)h+=`<div class="tnote">${d.inFiles?'Saved in the Files app folder':'Downloads are kept on '+DEV+' in'} <a href="${hashFor(d.folder,'files')}">${esc(d.folder)}</a></div>`}
+    if(d.folder)h+=`<div class="tnote">${d.inFiles?'Saved on the iPhone (Files app) in':'Downloads are kept on '+DEV+' in'} <a href="${hashFor(d.folder,'files')}">${esc(d.folder)}</a></div>`}
   $('#tList').innerHTML=h}
 async function torPost(url,data){
   try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)});
@@ -2593,11 +2595,11 @@ def main(argv=None):
     print(f"  ✏️   Editing   {'on (rename, delete, move)' if CFG.edit else 'off'}")
     if TORRENTS.enabled:
         print(f"  🧲  Torrents  on, saving to {tdir}")
-        if TORRENTS.in_files:
+        if ISH and in_files_app(tdir):
             print("      ✓  that's a Files app folder: finished torrents are already on the iPhone")
         elif ISH:
-            print("      💡  to save straight into the Files app:  mkdir -p /mnt/dl && mount -t ios . /mnt/dl")
-            print("          then start with  --torrent-dir /mnt/dl")
+            print("      ✓  finished torrents appear in the Files app under Browse → iSH")
+            print("         (first time: in Files tap Edit and turn on iSH)")
         if share_rel(tdir) is None and not TORRENTS.in_files:
             print("      ⚠️  that folder is outside the shared folder, so it can't be saved to the iPhone")
     if not HAVE_PIL:

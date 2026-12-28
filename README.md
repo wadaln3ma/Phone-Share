@@ -61,7 +61,7 @@ phone-share
 You'll see something like:
 
 ```
-  Phone Share 1.4.0
+  Phone Share 1.4.1
   📂  Sharing   /storage/emulated/0
   📱  Open      http://192.168.1.23:8080   (same Wi-Fi or hotspot)
   🔑  PIN       4827
@@ -190,7 +190,25 @@ mkdir -p /mnt/dl && mount -t ios . /mnt/dl     # pick a folder in the Files app
 phone-share /mnt/dl --torrent-dir /mnt/dl --no-pin
 ```
 
-Open `http://127.0.0.1:8080` in Safari and tap 🧲. Finished torrents land straight in the
+Open `http://127.0.0.1:8080` in Safari and tap 🧲.
+
+No mount needed: you can also save into iSH's own storage (e.g. `~/Downloads`) — the Files app
+shows it under **Browse → iSH** (in Files, tap *Edit* and turn on iSH once).
+
+**Start automatically when iSH opens.** iOS still closes iSH after a while in the background
+(for example when the phone lies still). Unfinished torrents resume on the next start, so make
+that start automatic — run this once in iSH:
+
+```sh
+cat >> ~/.profile <<'END'
+if ! pgrep -f "phone.share" >/dev/null; then
+  mkdir -p ~/Downloads
+  phone-share ~/Downloads --torrent-dir ~/Downloads --no-pin
+fi
+END
+```
+
+Now opening iSH is all it takes to get going again. Finished torrents land straight in the
 Files folder you picked. Phone Share keeps iSH running in the background on its own (allow
 location access when iOS asks — that's what keeps it awake; it costs some battery).
 iSH is slower than a real phone or computer, so expect a few MB/s.

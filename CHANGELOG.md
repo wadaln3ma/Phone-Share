@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1 — 2026-12-28
+- iSH: torrents saved in iSH's own storage count as "in the Files app" too (Browse → iSH),
+  so no `mount` is needed — and Phone Share can start automatically when iSH opens
+  (README: "Start automatically when iSH opens")
+
 ## 1.4.0 — 2026-12-28
 - 📱 iSH mode: run Phone Share on the iPhone itself (iSH app) and download torrents straight
   into a Files app folder
